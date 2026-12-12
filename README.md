@@ -51,12 +51,14 @@ ClipDownloader/
         ├── AndroidManifest.xml
         ├── java/com/clipdownloader/
         │   ├── App.kt                        # Application：通知渠道
-        │   ├── MainActivity.kt               # 主界面：底部四 Tab + 权限引导 + 剪贴板读取
+        │   ├── MainActivity.kt               # 主界面：底部五个页签（首页 / 下载 / 主页下载 / 作品库 / 设置）+ 权限引导 + 剪贴板读取
         │   ├── ShareActivity.kt              # 分享入口（ACTION_SEND / PROCESS_TEXT）
         │   ├── DouyinLoginDialog.kt          # 抖音网页版登录对话框（登录后主页作品可翻页获取全部）
         │   ├── DownloadResultActivity.kt     # 下载完成通知点击跳转
         │   ├── DownloadsAdapter.kt           # 下载页列表（进度 / 历史）
         │   ├── MediaPickAdapter.kt           # 解析结果勾选列表
+        │   ├── LibraryAdapter.kt             # 作品库卡片墙（一个作品一张卡片）
+        │   ├── WorkDetailActivity.kt         # 作品详情：这个作品的全部文件（打开 / 分享 / 删除）
         │   ├── download/
         │   │   ├── DownloadManager.kt         # 下载调度中心（全局单例，含批量状态与并发控制）
         │   │   ├── PlatformParser.kt          # 链接识别 → Platform 枚举
@@ -84,25 +86,36 @@ ClipDownloader/
         │   ├── model/
         │   │   ├── ParsedMedia.kt             # 数据模型 + Platform 枚举
         │   │   ├── DownloadRecord.kt          # 下载记录 / 批量状态模型
-        │   │   └── PublishTime.kt             # 作品发布时间的归一与展示（纯 Kotlin）
-        │   └── util/
-        │       ├── PreferencesManager.kt      # SharedPreferences 封装 + 云端通道默认定义
-        │       ├── DownloadRecordStore.kt     # 下载历史（JSON 持久化，异步写 / 内存读）
-        │       ├── LogFile.kt                 # 日志文件（单后台线程写入）
-        │       └── ThumbLoader.kt             # 统一缩略图加载（本地优先 + 带 Referer）
-        ├── res/
+        │   │   ├── PublishTime.kt             # 作品发布时间的归一与展示（纯 Kotlin）
+        │   │   ├── WorkLayout.kt              # 落盘排版规则：目录名 / 文件名 / 序号与实况配对（纯 Kotlin）
+        │   │   └── LibraryWorks.kt            # 作品库：把下载记录与磁盘文件归并成作品（纯 Kotlin）
+        │   ├── util/
+        │   │   ├── PreferencesManager.kt      # SharedPreferences 封装 + 云端通道默认定义
+        │   │   ├── DownloadRecordStore.kt     # 下载历史（JSON 持久化，异步写 / 内存读）
+        │   │   ├── LogFile.kt                 # 日志文件（单后台线程写入）
+        │   │   ├── ThumbLoader.kt             # 统一缩略图加载（本地优先 + 带 Referer）
+        │   │   └── FileActions.kt             # 打开 / 分享 / 定位已下载文件所在文件夹（下载页与作品详情共用）
+        │   └── view/
+        │       └── SquareFrameLayout.kt       # 高度跟随宽度的容器（作品库卡片与文件网格的正方形封面位）
+        └── res/
             ├── layout/
             │   ├── activity_main.xml          # 骨架：Toolbar + 内容区 + 底部导航
             │   ├── view_home.xml              # 首页
             │   ├── view_downloads.xml         # 下载页
             │   ├── view_profile.xml           # 主页下载（含「登录抖音」入口）
             │   ├── view_settings.xml          # 设置页
+            │   ├── view_library.xml           # 作品库（封面卡片墙 + 空态）
             │   ├── item_download.xml          # 下载条目（单/多文件两种布局）
             │   ├── item_media_pick.xml        # 解析结果条目
             │   ├── item_setting.xml           # 设置行（标题 + 摘要 + 箭头），被设置页 include
-            │   └── item_platform_channel.xml  # 平台首选通道行（代码动态生成）
-            ├── menu/menu_bottom_nav.xml
-            ├── drawable/                      # bg_badge / ic_music / ic_notification / ic_launcher_foreground
+            │   ├── item_platform_channel.xml  # 平台首选通道行（代码动态生成）
+            │   ├── item_library_work.xml      # 作品库卡片
+            │   ├── activity_work_detail.xml   # 作品详情
+            │   └── item_work_file.xml         # 作品详情里的文件卡片
+            ├── menu/
+            │   ├── menu_bottom_nav.xml        # 底部导航：首页 / 下载 / 主页下载 / 作品库 / 设置
+            │   └── menu_work_detail.xml       # 作品详情右上角菜单（删除作品）
+            ├── drawable/                      # bg_badge / ic_music / ic_notification / ic_library / ic_launcher_foreground
             ├── mipmap-anydpi-v26/             # 自适应图标
             ├── values/                        # colors / strings / themes / ids
             ├── values-night/colors.xml        # 深色模式
@@ -110,6 +123,9 @@ ClipDownloader/
     └── src/test/
         ├── java/com/clipdownloader/download/sign/DouyinSigningGoldenTest.kt  # 抖音签名黄金向量测试
         ├── java/com/clipdownloader/model/PublishTimeTest.kt                  # 发布时间归一 / 格式化
+        ├── java/com/clipdownloader/model/WorkLayoutTest.kt                   # 落盘排版：命名 / 序号 / 标识识别 / 覆盖替换范围
+        ├── java/com/clipdownloader/model/LibraryWorksTest.kt                 # 作品库归并（新旧两版文件名、只凭磁盘列出作品）
+        ├── java/com/clipdownloader/model/DownloadRecordTest.kt               # 下载记录按文件裁剪
         └── resources/douyin_signing_golden.json                               # 由参考实现生成的向量
 ```
 
@@ -126,7 +142,7 @@ ClipDownloader/
 ```bash
 ./gradlew assembleRelease    # APK 输出到 app/build/outputs/apk/release/
 ./gradlew assembleDebug      # 调试版 APK
-./gradlew testDebugUnitTest  # 单元测试（抖音签名移植的黄金向量测试）
+./gradlew testDebugUnitTest  # 单元测试（抖音签名 / 发布时间 / 落盘排版 / 作品库 / 下载记录）
 ```
 
 APK 文件名固定为 `ClipDownloader_v{versionName}.apk`。若走命令行构建，需设置 `ANDROID_HOME` 环境变量，或在 `local.properties` 里写好 `sdk.dir`（注意用正斜杠）。
@@ -163,9 +179,9 @@ push 到 `main` 或发起 PR 时触发，跑一次 `assembleDebug` 确认能编�
 
 | 情况 | 处理 |
 |------|------|
-| 视频与原图都下载成功 | 保存 `xxx_live.mp4` + `xxx.jpg` |
-| 封面原图下载失败 | 仅保存 `xxx_live.mp4` |
-| live 视频下载失败 | 仅保存 `xxx.jpg` |
+| 动态视频与静态原图都下载成功 | 保存 `…_NN.mp4` + `…_NN_cover.jpg`（NN 是这张图在作品里的序号，两份同序号配对） |
+| 静态原图下载失败 | 仅保存 `…_NN.mp4` |
+| 动态视频下载失败 | 仅保存 `…_NN_cover.jpg` |
 | 两者都失败 | 该条目记为失败 |
 
 > 不使用「合成单文件 Motion Photo」方案，是为了避免部分机型/相册识别异常导致用户混淆。
@@ -221,5 +237,5 @@ Manifest 中另用 `<queries>` 声明了各厂商相册/文件管理器包名，
 1. 云端通道均为第三方公共服务，实例地址或接口协议可能随时变更，建议在设置中自建或替换为可用通道
 2. 抖音/快手等平台 API 可能随时变化，本地解析逻辑需要相应更新
 3. 抖音网页端签名算法（`a_bogus` / `x-secsdk-web-signature`）与盐值随抖音前端 SDK 版本变化；接口返回空 body 或 `403 Blocked by ArgusSecurityPlugin …` 时，需要对照社区维护的参考实现更新 `download/sign/` 下的实现并重新生成黄金向量
-3. `clipdownloader.jks` 与其中的口令为固定签名，用于保证各版本可覆盖安装；请勿替换，否则老版本无法升级
-4. 下载大文件时建议连接 WiFi，或在设置中开启「仅 WiFi 下载」
+4. `clipdownloader.jks` 与其中的口令为固定签名，用于保证各版本可覆盖安装；请勿替换，否则老版本无法升级
+5. 下载大文件时建议连接 WiFi，或在设置中开启「仅 WiFi 下载」
