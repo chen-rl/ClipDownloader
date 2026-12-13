@@ -28,8 +28,8 @@ class PreferencesManager(context: Context) {
         prefs.edit().putBoolean("save_bgm", enabled).apply()
     }
 
-    // === 作品评论保存（抖音）：默认关，开启后下载作品时自动拉取评论、回复与评论配图 ===
-    fun isSaveComments(): Boolean = prefs.getBoolean("save_comments", false)
+    // === 作品评论保存（抖音）：默认开，按防风控策略自动拉取单作品/小批量评论、回复与配图 ===
+    fun isSaveComments(): Boolean = prefs.getBoolean("save_comments", true)
 
     fun setSaveComments(enabled: Boolean) {
         prefs.edit().putBoolean("save_comments", enabled).apply()
@@ -40,6 +40,16 @@ class PreferencesManager(context: Context) {
 
     fun setCommentLimit(limit: Int) {
         prefs.edit().putInt("comment_limit", limit.coerceIn(20, 2000)).apply()
+    }
+
+    /**
+     * 主页批量下载时自动抓评的作品数上限（防风控）：
+     * 0 = 仅单作品自动抓；5 = 单批 ≤ 5 个作品自动抓（默认）；10 = ≤ 10 个；-1 = 不限制。
+     */
+    fun getCommentBatchLimit(): Int = prefs.getInt("comment_batch_limit", 5)
+
+    fun setCommentBatchLimit(limit: Int) {
+        prefs.edit().putInt("comment_batch_limit", limit).apply()
     }
 
     // === 解析模式：本地解析（开）/ 云端解析（关，云端失败不回落本地） ===

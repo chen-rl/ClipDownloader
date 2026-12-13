@@ -26,8 +26,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.clipdownloader.databinding.ActivityWorkDetailBinding
 import com.clipdownloader.databinding.ItemWorkFileBinding
+import com.clipdownloader.download.CommentArchiveQueue
 import com.clipdownloader.download.DownloadManager
-import com.clipdownloader.download.DouyinCommentFetcher
 import com.clipdownloader.model.DownloadRecord
 import com.clipdownloader.model.LibraryWorks
 import com.clipdownloader.model.Platform
@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,14 +53,17 @@ import java.util.Locale
  * 作品详情：作品库里点开一个作品后，查看文案、作者、发布日期、所在目录，
  * 下方以「文件 / 评论」双 Tab 展示该作品的全部媒体文件以及已保存的评论与楼中楼回复。
  *
- * 点文件打开，长按分享或删除；右上角菜单可删除整个作品（连同评论文件与评论配图目录）。
- * 作品库以磁盘上的文件为准，所以没有「只移出作品库、保留文件」这种操作——文件还在，作品就还在。
+ * 评论抓取统一经全局串行队列 [CommentArchiveQueue]：
+ * - 若后台已在自动拉取当前作品，直接复用同一进度并实时回显，拉完自动刷新，不发重复请求；
+ * - 若本地尚未存过评论且开启了自动保存评论，切到「评论」页签时自动按防风控规则补拉一次；
+ * - 点文件打开，长按分享或删除；右上角菜单可删除整个作品（连同评论文件与评论配图目录）。
  */
 class WorkDetailActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityWorkDetailBinding
     private val recordStore by lazy { DownloadRecordStore.get(this) }
     private val downloadManager by lazy { DownloadManager.get(this) }
+    private val commentQueue by lazy { CommentArchiveQueue.get(this) }
     private val prefs by lazy { PreferencesManager(this) }
     private val saveRoot by lazy { File(prefs.getSavePath()) }
 
@@ -76,9 +80,39 @@ class WorkDetailActivity : AppCompatActivity() {
     private var sortByHot: Boolean = true
     private var authorOnly: Boolean = false
     private var searchQuery: String = ""
-    private var fetchingComments: Boolean = false
+    /** 本次打开详情页是否已自动尝试过补拉评论（防止空评论/失败时反复自动重拉） */
+    private var autoFetchTriedOnOpen: Boolean = false
+    private var lastFetchError: String = ""
 
     private val recordListener: (List<DownloadRecord>) -> Unit = { reload() }
+    private val queueStateListener: () -> Unit = {
+        if (!isFinishing && !isDestroyed) renderComments()
+    }
+    private val queueCompletionListener: (CommentArchiveQueue.CompletionEvent) -> Unit = { ev ->
+        val w = work
+        if (!isFinishing && !isDestroyed && w != null && ev.workToken == w.token) {
+            if (ev.archive != null) {
+                lastFetchError = if (ev.riskTripped) ev.error else ""
+                commentsArchive = ev.archive
+                bind(w.copy(commentCount = ev.archive.savedItemCount()))
+                if (!ev.isAuto) {
+                    val imgHint = if (ev.downloadedImages > 0) "，配图 ${ev.downloadedImages} 张" else ""
+                    val msg = if (ev.riskTripped) {
+                        "已保存 ${ev.archive.savedItemCount()} 条评论$imgHint（后续触发风控保护已暂停）"
+                    } else {
+                        "已保存 ${ev.archive.savedItemCount()} 条评论$imgHint"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                }
+            } else if (ev.error.isNotBlank()) {
+                lastFetchError = ev.error
+                if (!ev.isAuto) {
+                    Toast.makeText(this, ev.error, Toast.LENGTH_LONG).show()
+                }
+            }
+            renderComments()
+        }
+    }
 
     /** 等系统删除确认框返回后要收尾的那一批文件，以及删完后要做的事（参数：真正删掉的文件数） */
     private var pendingDelete: List<String> = emptyList()
@@ -125,12 +159,13 @@ class WorkDetailActivity : AppCompatActivity() {
             work?.let { FileActions.openFolder(this, it.dir) }
         }
 
-        // 双 Tab 切换：文件 / 评论
+        // 双 Tab 切换：文件 / 评论；切到评论时若开启自动保存且本地尚无档案，自动低频补拉一次
         binding.tabWorkDetail.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val showComments = checkedId == R.id.btn_tab_comments
             binding.layoutTabFiles.visibility = if (showComments) View.GONE else View.VISIBLE
             binding.layoutTabComments.visibility = if (showComments) View.VISIBLE else View.GONE
+            if (showComments) maybeAutoFetchComments()
         }
 
         // 评论工具条：排序、仅看作者、搜索、拉取/更新、分享
@@ -152,19 +187,23 @@ class WorkDetailActivity : AppCompatActivity() {
                 renderComments()
             }
         })
-        binding.btnCommentFetch.setOnClickListener { fetchComments() }
-        binding.btnCommentsEmptyFetch.setOnClickListener { fetchComments() }
+        binding.btnCommentFetch.setOnClickListener { fetchComments(isAuto = false) }
+        binding.btnCommentsEmptyFetch.setOnClickListener { fetchComments(isAuto = false) }
         binding.btnCommentShare.setOnClickListener { shareComments() }
     }
 
     override fun onStart() {
         super.onStart()
         recordStore.addListener(recordListener)
+        commentQueue.addStateListener(queueStateListener)
+        commentQueue.addCompletionListener(queueCompletionListener)
     }
 
     override fun onStop() {
         super.onStop()
         recordStore.removeListener(recordListener)
+        commentQueue.removeStateListener(queueStateListener)
+        commentQueue.removeCompletionListener(queueCompletionListener)
     }
 
     /** 从下载记录与磁盘重新归并出这个作品并读取其评论档案；记录一变就会走到这里 */
@@ -187,6 +226,9 @@ class WorkDetailActivity : AppCompatActivity() {
             commentsArchive = pair.second
             bind(current)
             renderComments()
+            if (binding.tabWorkDetail.checkedButtonId == R.id.btn_tab_comments) {
+                maybeAutoFetchComments()
+            }
         }
     }
 
@@ -211,17 +253,38 @@ class WorkDetailActivity : AppCompatActivity() {
 
     // ==================== 评论展示与拉取 ====================
 
+    /** 切到「评论」Tab 且本地还没有存档时，若开关开启且未处风控冷却期，自动补拉一次 */
+    private fun maybeAutoFetchComments() {
+        val w = work ?: return
+        if (autoFetchTriedOnOpen) return
+        if (w.platform != Platform.DOUYIN) return
+        if (!prefs.isSaveComments()) return
+        if (commentsArchive != null) return
+        val qState = commentQueue.stateOf(w.token)
+        if (qState.active || qState.queuedPosition > 0) return
+        if (commentQueue.circuitBreaker.isInCooldown()) return
+        val awemeId = downloadManager.resolveDouyinAwemeId(w)
+        if (awemeId.isNullOrBlank()) return
+
+        autoFetchTriedOnOpen = true
+        fetchComments(isAuto = true)
+    }
+
     private fun renderComments() {
         val w = work ?: return
         val archive = commentsArchive
         val isDouyin = w.platform == Platform.DOUYIN
         val hasComments = archive != null && archive.comments.isNotEmpty()
+        val qState = commentQueue.stateOf(w.token)
+        val busy = qState.active || qState.queuedPosition > 0
+        val cooldownText = commentQueue.circuitBreaker.cooldownSummary()
 
         binding.cardCommentToolbar.visibility = if (isDouyin || hasComments) View.VISIBLE else View.GONE
         binding.btnCommentFetch.visibility = if (isDouyin) View.VISIBLE else View.GONE
-        binding.btnCommentFetch.isEnabled = !fetchingComments
+        binding.btnCommentFetch.isEnabled = !busy
         binding.btnCommentFetch.text = when {
-            fetchingComments -> "拉取中…"
+            qState.active -> "拉取中…"
+            qState.queuedPosition > 0 -> "排队中…"
             hasComments -> "更新评论"
             else -> "拉取评论"
         }
@@ -230,8 +293,16 @@ class WorkDetailActivity : AppCompatActivity() {
         binding.btnCommentSort.visibility = if (hasComments) View.VISIBLE else View.GONE
         binding.btnCommentAuthor.visibility = if (hasComments) View.VISIBLE else View.GONE
 
-        if (!fetchingComments) {
-            if (archive != null) {
+        when {
+            busy -> {
+                binding.tvCommentsStatus.visibility = View.VISIBLE
+                binding.tvCommentsStatus.text = qState.progress
+            }
+            lastFetchError.isNotBlank() && !hasComments -> {
+                binding.tvCommentsStatus.visibility = View.VISIBLE
+                binding.tvCommentsStatus.text = lastFetchError
+            }
+            archive != null -> {
                 val timeText = if (archive.fetchedAt > 0L) TIME_FMT.format(Date(archive.fetchedAt)) else ""
                 val mediaCnt = archive.savedMediaCount()
                 binding.tvCommentsStatus.visibility = View.VISIBLE
@@ -240,8 +311,14 @@ class WorkDetailActivity : AppCompatActivity() {
                     if (archive.totalCount > 0) append("（平台共 ${WorkComments.formatCount(archive.totalCount.toLong())}）")
                     if (mediaCnt > 0) append(" · 配图 $mediaCnt 张")
                     if (timeText.isNotBlank()) append(" · 更新于 $timeText")
+                    if (lastFetchError.isNotBlank()) append("\n$lastFetchError")
                 }
-            } else {
+            }
+            cooldownText.isNotBlank() && isDouyin -> {
+                binding.tvCommentsStatus.visibility = View.VISIBLE
+                binding.tvCommentsStatus.text = "$cooldownText（点「拉取评论」可手动重试）"
+            }
+            else -> {
                 binding.tvCommentsStatus.visibility = View.GONE
             }
         }
@@ -252,12 +329,18 @@ class WorkDetailActivity : AppCompatActivity() {
             binding.layoutCommentsEmpty.visibility = View.VISIBLE
             binding.tvCommentsEmptyHint.text = when {
                 !isDouyin -> "当前版本仅支持自动抓取抖音作品的评论"
+                busy -> qState.progress
                 archive != null -> "该作品暂无评论"
+                cooldownText.isNotBlank() -> "$cooldownText\n你可以稍后再试，或手动点下方按钮重试"
                 else -> "还没有保存评论\n拉取后会自动在作品文件夹生成 comments.json、comments.txt 与评论配图"
             }
             binding.btnCommentsEmptyFetch.visibility = if (isDouyin) View.VISIBLE else View.GONE
-            binding.btnCommentsEmptyFetch.isEnabled = !fetchingComments
-            binding.btnCommentsEmptyFetch.text = if (fetchingComments) "正在拉取评论…" else "立即拉取抖音评论"
+            binding.btnCommentsEmptyFetch.isEnabled = !busy
+            binding.btnCommentsEmptyFetch.text = when {
+                qState.active -> "正在拉取评论…"
+                qState.queuedPosition > 0 -> "排队等待拉取…"
+                else -> "立即拉取抖音评论"
+            }
             return
         }
 
@@ -280,64 +363,35 @@ class WorkDetailActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchComments() {
+    private fun fetchComments(isAuto: Boolean) {
         val w = work ?: return
-        if (fetchingComments) return
         if (w.platform != Platform.DOUYIN) {
-            Toast.makeText(this, "当前仅支持抓取抖音作品的评论", Toast.LENGTH_SHORT).show()
+            if (!isAuto) Toast.makeText(this, "当前仅支持抓取抖音作品的评论", Toast.LENGTH_SHORT).show()
             return
         }
         val awemeId = downloadManager.resolveDouyinAwemeId(w)
         if (awemeId.isNullOrBlank()) {
-            Toast.makeText(this, "无法识别该作品的抖音 ID，请尝试重新下载该作品后再拉取评论", Toast.LENGTH_LONG).show()
+            if (!isAuto) {
+                Toast.makeText(this, "无法识别该作品的抖音 ID，请尝试重新下载该作品后再拉取评论", Toast.LENGTH_LONG).show()
+            }
             return
         }
-        val dir = File(w.dir)
-        fetchingComments = true
-        binding.tvCommentsStatus.visibility = View.VISIBLE
-        binding.tvCommentsStatus.text = "正在拉取抖音评论…"
-        renderComments()
-
-        lifecycleScope.launch {
-            try {
-                val limit = prefs.getCommentLimit()
-                val res = DouyinCommentFetcher().fetchAndSave(
-                    awemeId = awemeId,
-                    workToken = w.token,
-                    workDir = dir,
-                    workTitle = w.title,
-                    workAuthor = w.author,
-                    maxComments = limit,
-                    activity = this@WorkDetailActivity,
-                    onProgress = { msg ->
-                        runOnUiThread {
-                            if (!isFinishing && !isDestroyed) {
-                                binding.tvCommentsStatus.visibility = View.VISIBLE
-                                binding.tvCommentsStatus.text = msg
-                            }
-                        }
-                    }
-                )
-                if (isFinishing || isDestroyed) return@launch
-                if (res.archive != null) {
-                    commentsArchive = res.archive
-                    bind(w.copy(mediaId = awemeId, commentCount = res.archive.savedItemCount()))
-                    val imgHint = if (res.downloadedImages > 0) "，配图 ${res.downloadedImages} 张" else ""
-                    Toast.makeText(
-                        this@WorkDetailActivity,
-                        "已保存 ${res.archive.savedItemCount()} 条评论$imgHint",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    binding.tvCommentsStatus.visibility = View.VISIBLE
-                    binding.tvCommentsStatus.text = "拉取失败：${res.error}"
-                    Toast.makeText(this@WorkDetailActivity, res.error.ifBlank { "拉取评论失败" }, Toast.LENGTH_LONG).show()
-                }
-            } finally {
-                fetchingComments = false
-                if (!isFinishing && !isDestroyed) renderComments()
-            }
+        lastFetchError = ""
+        val notice = commentQueue.enqueue(
+            CommentArchiveQueue.Task(
+                awemeId = awemeId,
+                workToken = w.token,
+                workDir = File(w.dir),
+                workTitle = w.title,
+                workAuthor = w.author,
+                isAuto = isAuto,
+                activityRef = WeakReference(this)
+            )
+        )
+        if (!notice.isNullOrBlank() && !isAuto) {
+            Toast.makeText(this, notice, Toast.LENGTH_SHORT).show()
         }
+        renderComments()
     }
 
     private fun shareComments() {
@@ -394,7 +448,6 @@ class WorkDetailActivity : AppCompatActivity() {
             val count = withContext(Dispatchers.IO) {
                 val gone = paths.filter { !File(it).exists() }
                 dropFromRecords(gone.toSet())
-                // 删除整个作品且全部媒体文件已删掉时，顺手把评论文件与 comments_media/ 一并清干净
                 if (commentsDirToClean != null && gone.size == paths.size) {
                     WorkComments.deleteAll(commentsDirToClean)
                 }

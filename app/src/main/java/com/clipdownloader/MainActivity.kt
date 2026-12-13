@@ -64,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private var batchListener: ((List<DownloadBatchState>) -> Unit)? = null
     private var recordListener: ((List<DownloadRecord>) -> Unit)? = null
     private var savedProfilesListener: ((List<SavedProfile>) -> Unit)? = null
+    private var commentDoneListener: ((com.clipdownloader.download.CommentArchiveQueue.CompletionEvent) -> Unit)? = null
 
     /** 本次进程内是否已弹过通知权限申请（避免每次 onResume 都弹） */
     private var notifPermissionPrompted = false
@@ -175,6 +176,12 @@ class MainActivity : AppCompatActivity() {
 
         // 作品库的适配器要先建好：底部导航恢复到「作品库」页签时会立刻刷新它
         setupLibrary()
+        // 后台自动归档评论完成后，立即刷新作品库卡片上的「评 N」角标
+        commentDoneListener = { event ->
+            if (event.archive != null) refreshLibrary(force = true)
+        }
+        com.clipdownloader.download.CommentArchiveQueue.get(this)
+            .addCompletionListener(commentDoneListener!!)
         setupBottomNav()
         setupHome()
         setupDownloads()
@@ -1488,24 +1495,56 @@ class MainActivity : AppCompatActivity() {
             prefs.setSaveBgm(checked)
         }
 
-        // 抖音作品评论与回复保存（默认关，详情页始终支持手动拉取）
+        // 抖音作品评论与回复保存（默认开，按防风控策略自动拉取单作品/小批量；详情页也支持自动补拉与手动更新）
         s.switchSaveComments.isChecked = prefs.isSaveComments()
         s.switchSaveComments.setOnCheckedChangeListener { _, checked ->
             prefs.setSaveComments(checked)
+            if (!checked) {
+                com.clipdownloader.download.CommentArchiveQueue.get(this).cancelPendingAuto()
+            }
+        }
+        fun refreshCommentBatchLimitSummary() {
+            val bl = prefs.getCommentBatchLimit()
+            s.tvCommentBatchLimit.text = when {
+                bl == 0 -> "仅单作品自动抓（主页批量不自动，可在详情页按需拉）"
+                bl < 0 -> "不限制（大批量可能触发抖音风控）"
+                else -> "单批最多 $bl 个作品（超出可在作品详情按需拉取）"
+            }
+        }
+        refreshCommentBatchLimitSummary()
+        s.layoutCommentBatchLimit.setOnClickListener {
+            val options = intArrayOf(0, 5, 10, -1)
+            val labels = arrayOf(
+                "仅单作品自动抓（主页批量不自动 · 最稳）",
+                "单批最多 5 个作品（推荐 · 防风控）",
+                "单批最多 10 个作品",
+                "不限制（首次下整页博主可能触发风控）"
+            )
+            val cur = options.indexOf(prefs.getCommentBatchLimit()).let { if (it >= 0) it else 1 }
+            android.app.AlertDialog.Builder(this)
+                .setTitle("主页批量自动抓评上限（防风控）")
+                .setSingleChoiceItems(labels, cur) { dialog, which ->
+                    prefs.setCommentBatchLimit(options[which])
+                    refreshCommentBatchLimitSummary()
+                    dialog.dismiss()
+                }
+                .setNegativeButton("取消", null)
+                .show()
         }
         fun refreshCommentLimitSummary() {
             val lim = prefs.getCommentLimit()
-            val rep = com.clipdownloader.download.DouyinCommentFetcher.defaultRepliesLimit(lim)
-            s.tvCommentLimit.text = "${lim} 条主评（每条最多 ${rep} 条回复）"
+            val rep = com.clipdownloader.model.CommentGuard.maxRepliesPerThread(lim)
+            val threads = com.clipdownloader.model.CommentGuard.maxReplyThreads(lim)
+            s.tvCommentLimit.text = "${lim} 条主评（最多展 ${threads} 楼 · 每楼 ${rep} 条回复）"
         }
         refreshCommentLimitSummary()
         s.layoutCommentLimit.setOnClickListener {
             val options = intArrayOf(50, 100, 300, 1000)
             val labels = arrayOf(
-                "50 条主评（每条最多 20 条回复 · 最快）",
-                "100 条主评（每条最多 20 条回复 · 推荐）",
-                "300 条主评（每条最多 50 条回复）",
-                "1000 条主评（每条最多 100 条回复 · 耗时较长）"
+                "50 条主评（最多展 15 楼 · 每楼 20 条回复 · 最稳）",
+                "100 条主评（最多展 25 楼 · 每楼 20 条回复 · 推荐）",
+                "300 条主评（最多展 40 楼 · 每楼 30 条回复）",
+                "1000 条主评（最多展 60 楼 · 每楼 50 条回复 · 耗时较长）"
             )
             val cur = options.indexOf(prefs.getCommentLimit()).let { if (it >= 0) it else 1 }
             android.app.AlertDialog.Builder(this)
@@ -2098,5 +2137,8 @@ class MainActivity : AppCompatActivity() {
         batchListener?.let { downloadManager.removeBatchListener(it) }
         recordListener?.let { recordStore.removeListener(it) }
         savedProfilesListener?.let { savedProfileStore.removeListener(it) }
+        commentDoneListener?.let {
+            com.clipdownloader.download.CommentArchiveQueue.get(this).removeCompletionListener(it)
+        }
     }
 }

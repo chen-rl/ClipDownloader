@@ -1945,58 +1945,68 @@ private const val LINE_BREAK = "\n"
         }
     }
 
-    /** 批量下载结束后，在后台串行归档本批成功落盘的抖音作品评论、回复与评论配图 */
+    /**
+     * 批量下载结束后，按防风控策略把本批成功落盘的抖音作品送入全局串行评论队列：
+     * - 支持云端解析短链（v.douyin.com）展开还原 aweme_id，不再静默跳过；
+     * - 主页批量超过 [PreferencesManager.getCommentBatchLimit]（默认 5 个）时自动跳过，留到详情页按需拉；
+     * - 交给 [CommentArchiveQueue] 全局单队列串行执行，带随机抖动与风控熔断保护。
+     */
     private fun scheduleDouyinCommentArchival(
         batch: DownloadBatchState,
         mediaList: List<ParsedMedia>,
         results: List<DownloadResult>
     ) {
-        data class Target(
-            val awemeId: String,
-            val token: String,
-            val dir: File,
-            val title: String,
-            val author: String
-        )
-        val targets = LinkedHashMap<String, Target>()
-        mediaList.forEachIndexed { idx, media ->
-            val res = results.getOrNull(idx) ?: return@forEachIndexed
-            if (!res.success) return@forEachIndexed
-            val path = res.filePath?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
-            val dir = File(path).parentFile ?: return@forEachIndexed
-            val awemeId = media.mediaId.trim().takeIf { it.matches(Regex("\\d{6,}")) }
-                ?: platformWorkId(media.originalUrl.ifBlank { media.rawShareText })
-                ?: return@forEachIndexed
-            val token = workMarkerOf(media)
-            targets.putIfAbsent(
-                awemeId,
-                Target(
-                    awemeId = awemeId,
-                    token = token,
-                    dir = dir,
-                    title = media.title.ifBlank { batch.title },
-                    author = media.author.ifBlank { batch.subFolder.orEmpty() }
-                )
-            )
-        }
-        if (targets.isEmpty()) return
-        val limit = prefs.getCommentLimit()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            val fetcher = DouyinCommentFetcher()
-            targets.values.forEachIndexed { idx, t ->
-                try {
-                    fetcher.fetchAndSave(
-                        awemeId = t.awemeId,
-                        workToken = t.token,
-                        workDir = t.dir,
-                        workTitle = t.title,
-                        workAuthor = t.author,
-                        maxComments = limit
-                    )
-                } catch (e: Exception) {
-                    LogFile.w(TAG, "自动归档抖音评论失败 aweme=${t.awemeId}: ${e.message}")
+            data class Candidate(
+                val media: ParsedMedia,
+                val token: String,
+                val dir: File
+            )
+            val unique = LinkedHashMap<String, Candidate>()
+            mediaList.forEachIndexed { idx, media ->
+                val res = results.getOrNull(idx) ?: return@forEachIndexed
+                if (!res.success) return@forEachIndexed
+                val path = res.filePath?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+                val dir = File(path).parentFile ?: return@forEachIndexed
+                val token = workMarkerOf(media)
+                unique.putIfAbsent(token, Candidate(media, token, dir))
+            }
+            if (unique.isEmpty()) return@launch
+
+            val decision = com.clipdownloader.model.CommentGuard.shouldAutoArchiveBatch(
+                isProfile = batch.isProfile,
+                uniqueWorkCount = unique.size,
+                batchLimit = prefs.getCommentBatchLimit()
+            )
+            if (!decision.allowed) {
+                LogFile.d(TAG, "评论自动归档防风控跳过：${decision.reason}")
+                return@launch
+            }
+
+            val queue = CommentArchiveQueue.get(context)
+            if (queue.circuitBreaker.isInCooldown()) {
+                LogFile.w(TAG, "评论自动归档处于风控冷却期，跳过本批：${queue.circuitBreaker.cooldownSummary()}")
+                return@launch
+            }
+
+            for (c in unique.values) {
+                val awemeId = c.media.mediaId.trim().takeIf { it.matches(Regex("\\d{6,}")) }
+                    ?: platformWorkId(c.media.originalUrl.ifBlank { c.media.rawShareText })
+                    ?: workIdOf(c.media).takeIf { it.matches(Regex("\\d{6,}")) }
+                if (awemeId.isNullOrBlank()) {
+                    LogFile.w(TAG, "评论自动归档跳过：无法从链接提取抖音作品 ID（token=${c.token}）")
+                    continue
                 }
-                if (idx < targets.size - 1) kotlinx.coroutines.delay(500L)
+                queue.enqueue(
+                    CommentArchiveQueue.Task(
+                        awemeId = awemeId,
+                        workToken = c.token,
+                        workDir = c.dir,
+                        workTitle = c.media.title.ifBlank { batch.title },
+                        workAuthor = c.media.author.ifBlank { batch.subFolder.orEmpty() },
+                        isAuto = true
+                    )
+                )
             }
         }
     }

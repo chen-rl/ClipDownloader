@@ -660,7 +660,7 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="开=下载抖音作品后自动保存评论、二级回复与配图到作品文件夹（生成 comments.json 与 comments.txt）；关=不自动抓（作品详情页仍可随时手动拉取）"
+                            android:text="默认开启：单作品与小批量下载后在后台串行保存评论、二级回复与配图（comments.json + comments.txt），点开未抓评的作品详情「评论」页签也会自动补拉；触发限流会自动熔断冷却 15 分钟"
                             android:textSize="12sp"
                             android:textColor="?attr/colorOnSurfaceVariant"
                             android:layout_marginTop="2dp" />
@@ -671,6 +671,49 @@
                         android:id="@+id/switch_save_comments"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content" />
+
+                </LinearLayout>
+
+                <!-- 主页批量自动抓评防风控上限 -->
+                <LinearLayout
+                    android:id="@+id/layout_comment_batch_limit"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:padding="12dp"
+                    android:gravity="center_vertical"
+                    android:background="?attr/selectableItemBackground">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="主页批量自动抓评上限（防风控）"
+                            android:textSize="15sp"
+                            android:textColor="?attr/colorOnSurface" />
+
+                        <TextView
+                            android:id="@+id/tv_comment_batch_limit"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="单批最多 5 个作品（超出可在作品详情按需拉取）"
+                            android:textSize="12sp"
+                            android:textColor="?attr/colorOnSurfaceVariant"
+                            android:layout_marginTop="2dp" />
+
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="调整 ›"
+                        android:textSize="13sp"
+                        android:textColor="?attr/colorPrimary" />
 
                 </LinearLayout>
 

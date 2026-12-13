@@ -3,6 +3,7 @@ package com.clipdownloader.download
 import android.app.Activity
 import com.clipdownloader.App
 import com.clipdownloader.download.sign.DouyinRequestSigner
+import com.clipdownloader.model.CommentGuard
 import com.clipdownloader.model.Platform
 import com.clipdownloader.model.PublishTime
 import com.clipdownloader.model.WorkComments
@@ -19,7 +20,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 /**
- * 抖音作品评论、二级回复与评论配图/表情包抓取器。
+ * 抖音作品评论、二级回复与评论配图/表情包抓取器（带防风控抖动限速、回复楼层上限与熔断保护）。
  *
  * 经真机实测验证的接口与签名协议：
  * - 一级评论：`GET https://www.douyin.com/aweme/v1/web/comment/list/`
@@ -34,7 +35,9 @@ class DouyinCommentFetcher {
     data class FetchResult(
         val archive: WorkComments.Archive?,
         val downloadedImages: Int = 0,
-        val error: String = ""
+        val error: String = "",
+        /** true 表示请求过程中触发了风控熔断（队列应立刻停止后续后台自动任务并进入冷却） */
+        val riskTripped: Boolean = false
     )
 
     private val client = OkHttpClient.Builder()
@@ -47,8 +50,10 @@ class DouyinCommentFetcher {
      * 拉取指定抖音作品的评论、二级回复与配图，合并已有档案并落盘为 `comments.json` + `comments.txt`。
      *
      * @param maxComments 一级评论上限（如 50 / 100 / 300 / 1000）
-     * @param maxRepliesPerComment 每条一级评论最多拉取多少条二级回复
-     * @param activity 可选前台 Activity（缺少 cookie 或 403 时用来初始化 WebView 身份；为空时尝试 [App.currentActivity]）
+     * @param maxRepliesPerComment 单条有回复的楼层最多拉取多少条二级回复
+     * @param maxReplyThreads 单个作品最多展开多少个有回复楼层（按置顶→点赞高挑选，控爆款请求量）
+     * @param activity 可选前台 Activity（缺少 cookie 或游客态 403 时用 WebView 刷新；为空时尝试 [App.currentActivity]）
+     * @param circuitBreaker 可选全局熔断器；连续收到风控信号时立即中止翻页并触发冷却
      */
     suspend fun fetchAndSave(
         awemeId: String,
@@ -58,7 +63,9 @@ class DouyinCommentFetcher {
         workAuthor: String = "",
         maxComments: Int = 100,
         maxRepliesPerComment: Int = defaultRepliesLimit(maxComments),
+        maxReplyThreads: Int = CommentGuard.maxReplyThreads(maxComments),
         activity: Activity? = null,
+        circuitBreaker: CommentGuard.CircuitBreaker? = null,
         onProgress: ((String) -> Unit)? = null
     ): FetchResult = withContext(Dispatchers.IO) {
         val cleanId = awemeId.trim()
@@ -71,10 +78,12 @@ class DouyinCommentFetcher {
                     null,
                     error = "无法建立抖音网页身份（请先联网并在应用内打开页面重试）"
                 )
+            val loggedIn = DouyinWebCookieSeeder.isLoggedIn(cookie)
             val signer = DouyinRequestSigner(DouyinWebCookieSeeder.DESKTOP_UA)
-            var refreshed = false
+            var refreshedGuest = false
+            var riskTripped = false
 
-            // 1) 拉取一级评论（分页）
+            // 1) 拉取一级评论（分页 + 随机抖动 + 风控熔断）
             val rawComments = mutableListOf<JSONObject>()
             val seenCids = HashSet<String>()
             var cursor = 0L
@@ -100,23 +109,43 @@ class DouyinCommentFetcher {
                 )
                 val signed = signer.signProtectedQuery(pairs, uifid).query
                 val (code, json) = getJson(COMMENT_LIST_API + "?" + signed, cleanId, cookie, uifid)
-                if (code == 403 && !refreshed) {
-                    refreshed = true
+                val status = json?.optInt("status_code", -1) ?: -1
+
+                // 仅游客态允许 403 时静默刷新 1 次网页身份；已登录态绝不反复强刷保护账号
+                if (code == 403 && !loggedIn && !refreshedGuest) {
+                    refreshedGuest = true
+                    LogFile.w(TAG, "游客态评论接口 403，尝试静默刷新一次网页身份 aweme=$cleanId")
                     cookie = obtainCookie(cleanId, activity, forceRefresh = true) ?: break
                     continue
                 }
-                if (json == null || json.optInt("status_code", -1) != 0) {
-                    val status = json?.optInt("status_code", -1) ?: -1
-                    LogFile.w(TAG, "拉取一级评论失败 aweme=$cleanId page=$page HTTP=$code status=$status")
+                if (json == null || status != 0) {
+                    val isRisk = CommentGuard.isRiskResponse(code, json != null, status)
+                    val reason = when {
+                        code == 403 || code == 429 -> "HTTP $code"
+                        code == 200 && json == null -> "HTTP 200 空体"
+                        status != 0 && json != null -> "status=$status"
+                        else -> "HTTP $code"
+                    }
+                    LogFile.w(TAG, "拉取一级评论失败 aweme=$cleanId page=$page $reason risk=$isRisk")
+                    if (isRisk && circuitBreaker != null) {
+                        val immediate = loggedIn && (code == 403 || code == 429)
+                        if (circuitBreaker.recordRisk(reason, tripImmediately = immediate)) {
+                            riskTripped = true
+                        }
+                    }
                     if (rawComments.isEmpty()) {
-                        return@withContext FetchResult(
-                            null,
-                            error = "抖音评论接口无响应（HTTP $code），可登录抖音或稍后重试"
-                        )
+                        val msg = if (riskTripped && circuitBreaker != null) {
+                            circuitBreaker.cooldownSummary()
+                        } else {
+                            "抖音评论接口无响应（$reason），请稍后重试"
+                        }
+                        return@withContext FetchResult(null, error = msg, riskTripped = riskTripped)
                     }
                     truncated = true
                     break
                 }
+
+                circuitBreaker?.recordSuccess()
                 if (totalCount == 0) totalCount = json.optInt("total", 0)
                 val arr = json.optJSONArray("comments")
                 if (arr == null || arr.length() == 0) break
@@ -138,21 +167,43 @@ class DouyinCommentFetcher {
                 }
                 cursor = nextCursor
                 page++
-                delay(PAGE_DELAY_MS)
+                delay(CommentGuard.jitterMs(CommentGuard.PAGE_DELAY_MIN_MS, CommentGuard.PAGE_DELAY_MAX_MS))
             }
 
-            // 2) 拉取有回复的二级楼中楼（/aweme/v2/web/comment/list/reply/）
-            val withReplies = rawComments.filter { it.optInt("reply_comment_total", 0) > 0 }
+            // 2) 拉取高价值有回复楼层的二级楼中楼（/aweme/v2/web/comment/list/reply/）
             val repliesByParent = HashMap<String, List<WorkComments.CommentReply>>()
-            if (maxRepliesPerComment > 0 && withReplies.isNotEmpty()) {
+            if (!riskTripped && maxRepliesPerComment > 0 && maxReplyThreads > 0) {
+                val candidates = rawComments.mapIndexedNotNull { idx, obj ->
+                    val cid = obj.optString("cid")
+                    val rt = obj.optInt("reply_comment_total", 0)
+                    if (cid.isBlank() || rt <= 0) null
+                    else CommentGuard.ReplyCandidate(
+                        id = cid,
+                        isPinned = obj.optInt("stick_position", 0) > 0,
+                        likeCount = obj.optLong("digg_count", 0L),
+                        replyTotal = rt,
+                        orderIndex = idx
+                    )
+                }
+                val selectedIds = CommentGuard.selectReplyThreads(candidates, maxReplyThreads)
+                if (selectedIds.size < candidates.size) truncated = true
                 val uifid = uifidOf(cookie)
-                if (uifid != null) {
-                    withReplies.forEachIndexed { idx, parent ->
-                        val cid = parent.optString("cid")
-                        onProgress?.invoke("正在拉取回复 ${idx + 1}/${withReplies.size}…")
-                        val reps = fetchReplies(signer, cleanId, cid, maxRepliesPerComment, cookie, uifid)
+                if (uifid != null && selectedIds.isNotEmpty()) {
+                    for ((idx, cid) in selectedIds.withIndex()) {
+                        onProgress?.invoke("正在拉取回复 ${idx + 1}/${selectedIds.size}…")
+                        val (reps, tripped) = fetchReplies(
+                            signer, cleanId, cid, maxRepliesPerComment, cookie, uifid, loggedIn, circuitBreaker
+                        )
                         if (reps.isNotEmpty()) repliesByParent[cid] = reps
-                        if (idx < withReplies.lastIndex) delay(REPLY_DELAY_MS)
+                        if (tripped) {
+                            riskTripped = true
+                            truncated = true
+                            LogFile.w(TAG, "拉取二级回复触发风控熔断，立即保留已抓数据并停止 aweme=$cleanId")
+                            break
+                        }
+                        if (idx < selectedIds.lastIndex) {
+                            delay(CommentGuard.jitterMs(CommentGuard.REPLY_DELAY_MIN_MS, CommentGuard.REPLY_DELAY_MAX_MS))
+                        }
                     }
                 }
             }
@@ -211,28 +262,36 @@ class DouyinCommentFetcher {
             LogFile.d(
                 TAG,
                 "评论已保存 aweme=$cleanId：主评 ${merged.comments.size} 条，含回复共 ${merged.savedItemCount()} 条，" +
-                    "本次配图 $downloadedImages 张（平台总计 $totalCount）"
+                    "本次配图 $downloadedImages 张（平台总计 $totalCount，熔断=$riskTripped）"
             )
-            FetchResult(merged, downloadedImages = downloadedImages)
+            FetchResult(
+                archive = merged,
+                downloadedImages = downloadedImages,
+                error = if (riskTripped && circuitBreaker != null) circuitBreaker.cooldownSummary() else "",
+                riskTripped = riskTripped
+            )
         } catch (e: Exception) {
             LogFile.e(TAG, "抓取抖音评论异常 aweme=$cleanId", e)
             FetchResult(null, error = "抓取评论异常：${e.javaClass.simpleName}")
         }
     }
 
-    /** 拉取某条一级评论下的二级回复（v2 接口） */
+    /** 拉取某条一级评论下的二级回复（v2 接口），返回 (回复列表, 是否触发风控熔断) */
     private suspend fun fetchReplies(
         signer: DouyinRequestSigner,
         awemeId: String,
         commentId: String,
         maxReplies: Int,
         cookie: String,
-        uifid: String
-    ): List<WorkComments.CommentReply> {
+        uifid: String,
+        loggedIn: Boolean,
+        circuitBreaker: CommentGuard.CircuitBreaker?
+    ): Pair<List<WorkComments.CommentReply>, Boolean> {
         val out = mutableListOf<WorkComments.CommentReply>()
         val seen = HashSet<String>()
         var cursor = 0L
         var page = 1
+        var tripped = false
         while (out.size < maxReplies && page <= MAX_REPLY_PAGES) {
             val count = minOf(20, maxReplies - out.size).coerceAtLeast(1)
             val pairs = basePairs(uifid) + listOf(
@@ -246,10 +305,19 @@ class DouyinCommentFetcher {
             )
             val signed = signer.signProtectedQuery(pairs, uifid).query
             val (code, json) = getJson(COMMENT_REPLY_V2_API + "?" + signed, awemeId, cookie, uifid)
-            if (json == null || json.optInt("status_code", -1) != 0) {
-                LogFile.w(TAG, "拉取二级回复失败 cid=$commentId page=$page HTTP=$code")
+            val status = json?.optInt("status_code", -1) ?: -1
+            if (json == null || status != 0) {
+                val isRisk = CommentGuard.isRiskResponse(code, json != null, status)
+                LogFile.w(TAG, "拉取二级回复失败 cid=$commentId page=$page HTTP=$code status=$status risk=$isRisk")
+                if (isRisk && circuitBreaker != null) {
+                    val immediate = loggedIn && (code == 403 || code == 429)
+                    if (circuitBreaker.recordRisk("回复 HTTP $code", tripImmediately = immediate)) {
+                        tripped = true
+                    }
+                }
                 break
             }
+            circuitBreaker?.recordSuccess()
             val arr = json.optJSONArray("comments") ?: break
             if (arr.length() == 0) break
             var added = 0
@@ -265,9 +333,9 @@ class DouyinCommentFetcher {
             if (!hasMore || added == 0 || nextCursor <= cursor) break
             cursor = nextCursor
             page++
-            delay(REPLY_DELAY_MS)
+            delay(CommentGuard.jitterMs(CommentGuard.REPLY_DELAY_MIN_MS, CommentGuard.REPLY_DELAY_MAX_MS))
         }
-        return out
+        return out to tripped
     }
 
     private fun parseComment(
@@ -375,10 +443,6 @@ class DouyinCommentFetcher {
         return ""
     }
 
-    /**
-     * 下载单张评论配图或贴纸到 `comments_media/`，返回相对路径（如 `comments_media/c_123_0.png`）。
-     * 同评论同序号的文件若已落盘直接复用，不重复下载。
-     */
     private fun downloadMediaFile(
         mediaDir: File,
         cid: String,
@@ -387,7 +451,6 @@ class DouyinCommentFetcher {
     ): String? {
         if (media.url.isBlank()) return null
         val prefix = if (media.isSticker) "s_${cid}_$idx" else "c_${cid}_$idx"
-        // 若本地已有同名不同扩展的文件，直接复用
         if (mediaDir.exists()) {
             mediaDir.listFiles()?.firstOrNull { it.isFile && it.name.startsWith("$prefix.") && it.length() > 0L }
                 ?.let { return "${WorkComments.MEDIA_DIR_NAME}/${it.name}" }
@@ -447,7 +510,6 @@ class DouyinCommentFetcher {
         }
     }
 
-    /** 按文件头魔数确定真实图片扩展名，避免把 PNG/GIF/WebP 存成错后缀 */
     private fun sniffExt(file: File): String = try {
         val h = ByteArray(16)
         val n = file.inputStream().use { it.read(h) }
@@ -534,15 +596,9 @@ class DouyinCommentFetcher {
         private const val COMMENT_REPLY_V2_API = "https://www.douyin.com/aweme/v2/web/comment/list/reply/"
         private const val MAX_COMMENT_PAGES = 60
         private const val MAX_REPLY_PAGES = 10
-        private const val PAGE_DELAY_MS = 400L
-        private const val REPLY_DELAY_MS = 280L
         private const val MAX_MEDIA_BYTES = 15L * 1024 * 1024
 
         /** 根据一级评论上限给出合适的单楼二级回复上限 */
-        fun defaultRepliesLimit(maxComments: Int): Int = when {
-            maxComments >= 1000 -> 100
-            maxComments >= 300 -> 50
-            else -> 20
-        }
+        fun defaultRepliesLimit(maxComments: Int): Int = CommentGuard.maxRepliesPerThread(maxComments)
     }
 }
