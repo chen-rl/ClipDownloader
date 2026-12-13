@@ -51,7 +51,11 @@ object LibraryWorks {
         /** 卡片封面：作品里第一张图片文件，其次是第一个视频，都没有为空 */
         val coverPath: String,
         /** 记录里存的远程封面（本地封面读不出来时兜底） */
-        val coverUrl: String
+        val coverUrl: String,
+        /** 平台侧作品 ID（如抖音 aweme_id；用于详情页拉取/更新评论） */
+        val mediaId: String = "",
+        /** 本地已保存的评论与回复总条数（0 = 未保存评论） */
+        val commentCount: Int = 0
     )
 
     /**
@@ -65,6 +69,7 @@ object LibraryWorks {
         var publishTimeMs = 0L
         var coverUrl = ""
         var dir = ""
+        var mediaId = ""
         val paths = LinkedHashMap<String, Pair<String, Long>>()   // 路径 → (记录里的类型, 时长)
         val sizes = HashMap<String, Long>()
     }
@@ -81,6 +86,7 @@ object LibraryWorks {
             val paths = record.filePaths
             val titles = record.itemTitles
             val authors = record.itemAuthors
+            val mediaIds = record.itemMediaIds
             paths.forEachIndexed { i, path ->
                 if (path.isBlank()) return@forEachIndexed
                 val name = File(path).name
@@ -101,6 +107,11 @@ object LibraryWorks {
                 if (d.author.isBlank()) {
                     d.author = authors.getOrNull(i).orEmpty().ifBlank {
                         if (record.isProfile) record.title else authorOf(record.platform, path, token)
+                    }
+                }
+                if (d.mediaId.isBlank()) {
+                    d.mediaId = mediaIds.getOrNull(i).orEmpty().ifBlank {
+                        if (!record.isProfile) record.mediaId else ""
                     }
                 }
                 d.publishTimeMs = maxOf(d.publishTimeMs, record.publishTimes.getOrNull(i) ?: 0L)
@@ -127,6 +138,7 @@ object LibraryWorks {
                     isCover = tail?.cover == true
                 )
             }.let { files -> files.map { it.copy(label = labelOf(it, files)) } }
+            val commentSummary = if (d.dir.isNotBlank()) WorkComments.quickSummary(File(d.dir)) else WorkComments.Summary()
             Work(
                 token = d.key,
                 platform = d.platform,
@@ -138,7 +150,9 @@ object LibraryWorks {
                 typeLabel = typeLabelOf(items),
                 coverPath = items.firstOrNull { it.isImage }?.path
                     ?: items.firstOrNull { it.isVideo }?.path.orEmpty(),
-                coverUrl = d.coverUrl
+                coverUrl = d.coverUrl,
+                mediaId = d.mediaId.ifBlank { commentSummary.workId },
+                commentCount = commentSummary.savedCount
             )
         }
     }

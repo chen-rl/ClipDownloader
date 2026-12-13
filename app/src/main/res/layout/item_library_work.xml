@@ -59,6 +59,21 @@
                 android:textColor="#FFFFFF"
                 android:maxLines="1" />
 
+            <TextView
+                android:id="@+id/tv_comments"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|end"
+                android:layout_margin="6dp"
+                android:background="#B3000000"
+                android:paddingHorizontal="6dp"
+                android:paddingVertical="2dp"
+                android:text=""
+                android:textSize="10sp"
+                android:textColor="#FFFFFF"
+                android:maxLines="1"
+                android:visibility="gone" />
+
         </com.clipdownloader.view.SquareFrameLayout>
 
         <LinearLayout

@@ -81,6 +81,7 @@ class DownloadRecordStore private constructor(context: Context) {
                     publishTimes = r.publishTimes ?: emptyList(),
                     itemTitles = r.itemTitles ?: emptyList(),
                     itemAuthors = r.itemAuthors ?: emptyList(),
+                    itemMediaIds = r.itemMediaIds ?: emptyList(),
                 )
             }
             records.addAll(fixed.sortedByDescending { it.timestamp })

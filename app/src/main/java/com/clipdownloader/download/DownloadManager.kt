@@ -435,6 +435,7 @@ private const val LINE_BREAK = "\n"
             batch.itemPublishTimes.add(media.publishTimeMs)
             batch.itemTitles.add(media.title)
             batch.itemAuthors.add(media.author)
+            batch.itemMediaIds.add(media.mediaId)
             batch.itemSizes.add(0L)
             batch.itemSkipped.add(false)
             // 路径列表始终按解析条目占位，不能只在完成后 append；否则前面失败时，
@@ -555,6 +556,11 @@ private const val LINE_BREAK = "\n"
         saveRecord(batch)
         notifyBatchChanged()
 
+        // 自动附带保存抖音评论与回复（后台独立执行，不阻塞视频完成通知，失败也不影响作品下载结果）
+        if (prefs.isSaveComments() && platform == Platform.DOUYIN) {
+            scheduleDouyinCommentArchival(batch, mediaList, results)
+        }
+
         if (prefs.isShowDownloadResult()) {
             val okCount = results.count { it.success && !it.skippedExisting }
             val skipped = results.count { it.skippedExisting }
@@ -615,6 +621,7 @@ private const val LINE_BREAK = "\n"
                 publishTimes = batch.itemPublishTimes.toList(),
                 itemTitles = batch.itemTitles.toList(),
                 itemAuthors = batch.itemAuthors.toList(),
+                itemMediaIds = batch.itemMediaIds.toList(),
                 sizes = batch.itemSizes.toList(),
                 filePaths = batch.itemPaths.toList(),
                 itemSkipped = batch.itemSkipped.toList(),
@@ -1923,6 +1930,76 @@ private const val LINE_BREAK = "\n"
     /** 按平台与作品 ID 计算本地去重标识（与 [workMarkerOf] 在 mediaId 非空时完全一致，供增量早停判据用） */
     fun workMarkerOf(platform: Platform, mediaId: String): String =
         sha1Marker("${platform.name}|id:${mediaId.trim()}")
+
+    /**
+     * 为作品库里的抖音作品解析出平台侧 aweme_id（供详情页手动拉取 / 更新评论）：
+     * 优先用作品自身记录的 [mediaId]，为空时回查 `blogger_done` 中哈希匹配 [work.token] 的 ID
+     * （兼容此前主页下载的老作品）。
+     */
+    fun resolveDouyinAwemeId(work: com.clipdownloader.model.LibraryWorks.Work): String? {
+        if (work.platform != Platform.DOUYIN) return null
+        val direct = work.mediaId.trim()
+        if (direct.matches(Regex("\\d{6,}"))) return direct
+        return prefs.getBloggerDone().firstOrNull { id ->
+            id.matches(Regex("\\d{6,}")) && workMarkerOf(Platform.DOUYIN, id) == work.token
+        }
+    }
+
+    /** 批量下载结束后，在后台串行归档本批成功落盘的抖音作品评论、回复与评论配图 */
+    private fun scheduleDouyinCommentArchival(
+        batch: DownloadBatchState,
+        mediaList: List<ParsedMedia>,
+        results: List<DownloadResult>
+    ) {
+        data class Target(
+            val awemeId: String,
+            val token: String,
+            val dir: File,
+            val title: String,
+            val author: String
+        )
+        val targets = LinkedHashMap<String, Target>()
+        mediaList.forEachIndexed { idx, media ->
+            val res = results.getOrNull(idx) ?: return@forEachIndexed
+            if (!res.success) return@forEachIndexed
+            val path = res.filePath?.takeIf { it.isNotBlank() } ?: return@forEachIndexed
+            val dir = File(path).parentFile ?: return@forEachIndexed
+            val awemeId = media.mediaId.trim().takeIf { it.matches(Regex("\\d{6,}")) }
+                ?: platformWorkId(media.originalUrl.ifBlank { media.rawShareText })
+                ?: return@forEachIndexed
+            val token = workMarkerOf(media)
+            targets.putIfAbsent(
+                awemeId,
+                Target(
+                    awemeId = awemeId,
+                    token = token,
+                    dir = dir,
+                    title = media.title.ifBlank { batch.title },
+                    author = media.author.ifBlank { batch.subFolder.orEmpty() }
+                )
+            )
+        }
+        if (targets.isEmpty()) return
+        val limit = prefs.getCommentLimit()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            val fetcher = DouyinCommentFetcher()
+            targets.values.forEachIndexed { idx, t ->
+                try {
+                    fetcher.fetchAndSave(
+                        awemeId = t.awemeId,
+                        workToken = t.token,
+                        workDir = t.dir,
+                        workTitle = t.title,
+                        workAuthor = t.author,
+                        maxComments = limit
+                    )
+                } catch (e: Exception) {
+                    LogFile.w(TAG, "自动归档抖音评论失败 aweme=${t.awemeId}: ${e.message}")
+                }
+                if (idx < targets.size - 1) kotlinx.coroutines.delay(500L)
+            }
+        }
+    }
 
     private fun sha1Marker(key: String): String =
         java.security.MessageDigest.getInstance("SHA-1")

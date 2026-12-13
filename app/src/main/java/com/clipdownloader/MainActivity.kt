@@ -1488,6 +1488,37 @@ class MainActivity : AppCompatActivity() {
             prefs.setSaveBgm(checked)
         }
 
+        // 抖音作品评论与回复保存（默认关，详情页始终支持手动拉取）
+        s.switchSaveComments.isChecked = prefs.isSaveComments()
+        s.switchSaveComments.setOnCheckedChangeListener { _, checked ->
+            prefs.setSaveComments(checked)
+        }
+        fun refreshCommentLimitSummary() {
+            val lim = prefs.getCommentLimit()
+            val rep = com.clipdownloader.download.DouyinCommentFetcher.defaultRepliesLimit(lim)
+            s.tvCommentLimit.text = "${lim} 条主评（每条最多 ${rep} 条回复）"
+        }
+        refreshCommentLimitSummary()
+        s.layoutCommentLimit.setOnClickListener {
+            val options = intArrayOf(50, 100, 300, 1000)
+            val labels = arrayOf(
+                "50 条主评（每条最多 20 条回复 · 最快）",
+                "100 条主评（每条最多 20 条回复 · 推荐）",
+                "300 条主评（每条最多 50 条回复）",
+                "1000 条主评（每条最多 100 条回复 · 耗时较长）"
+            )
+            val cur = options.indexOf(prefs.getCommentLimit()).let { if (it >= 0) it else 1 }
+            android.app.AlertDialog.Builder(this)
+                .setTitle("单作品评论抓取上限")
+                .setSingleChoiceItems(labels, cur) { dialog, which ->
+                    prefs.setCommentLimit(options[which])
+                    refreshCommentLimitSummary()
+                    dialog.dismiss()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+
         // 微博解析端开关（仅首选通道=本地解析时显示）：开=PC 端，关=移动端
         s.switchWeiboEndpoint.isChecked = prefs.isWeiboPcEndpoint()
         s.switchWeiboEndpoint.setOnCheckedChangeListener { _, checked ->

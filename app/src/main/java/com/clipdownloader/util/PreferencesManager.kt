@@ -28,6 +28,20 @@ class PreferencesManager(context: Context) {
         prefs.edit().putBoolean("save_bgm", enabled).apply()
     }
 
+    // === 作品评论保存（抖音）：默认关，开启后下载作品时自动拉取评论、回复与评论配图 ===
+    fun isSaveComments(): Boolean = prefs.getBoolean("save_comments", false)
+
+    fun setSaveComments(enabled: Boolean) {
+        prefs.edit().putBoolean("save_comments", enabled).apply()
+    }
+
+    /** 单个作品一级评论抓取上限（50 / 100 / 300 / 1000，默认 100） */
+    fun getCommentLimit(): Int = prefs.getInt("comment_limit", 100).coerceIn(20, 2000)
+
+    fun setCommentLimit(limit: Int) {
+        prefs.edit().putInt("comment_limit", limit.coerceIn(20, 2000)).apply()
+    }
+
     // === 解析模式：本地解析（开）/ 云端解析（关，云端失败不回落本地） ===
     fun isLocalParse(): Boolean = prefs.getBoolean("local_parse", true)
     fun setLocalParse(local: Boolean) {

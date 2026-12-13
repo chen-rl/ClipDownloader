@@ -6,6 +6,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.View
@@ -20,13 +22,17 @@ import androidx.core.graphics.drawable.DrawableCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.clipdownloader.databinding.ActivityWorkDetailBinding
 import com.clipdownloader.databinding.ItemWorkFileBinding
+import com.clipdownloader.download.DownloadManager
+import com.clipdownloader.download.DouyinCommentFetcher
 import com.clipdownloader.model.DownloadRecord
 import com.clipdownloader.model.LibraryWorks
 import com.clipdownloader.model.Platform
 import com.clipdownloader.model.PublishTime
+import com.clipdownloader.model.WorkComments
 import com.clipdownloader.model.WorkLayout
 import com.clipdownloader.util.DownloadRecordStore
 import com.clipdownloader.util.FileActions
@@ -38,41 +44,56 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * 作品详情：作品库里点开一个作品后，看它的文案、作者、发布日期、所在目录和下面的全部文件。
- * 点文件打开，长按分享或删除；右上角菜单可以删除整个作品（连同文件）。
- * 作品库以磁盘上的文件为准，所以没有「只移出作品库、保留文件」这种操作——文件还在，作品就还在。
+ * 作品详情：作品库里点开一个作品后，查看文案、作者、发布日期、所在目录，
+ * 下方以「文件 / 评论」双 Tab 展示该作品的全部媒体文件以及已保存的评论与楼中楼回复。
  *
- * 作品的数据每次都从下载记录与磁盘重新归并，文件或记录一变页面跟着变；作品不在了就关闭。
+ * 点文件打开，长按分享或删除；右上角菜单可删除整个作品（连同评论文件与评论配图目录）。
+ * 作品库以磁盘上的文件为准，所以没有「只移出作品库、保留文件」这种操作——文件还在，作品就还在。
  */
 class WorkDetailActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityWorkDetailBinding
     private val recordStore by lazy { DownloadRecordStore.get(this) }
-    private val saveRoot by lazy { File(PreferencesManager(this).getSavePath()) }
+    private val downloadManager by lazy { DownloadManager.get(this) }
+    private val prefs by lazy { PreferencesManager(this) }
+    private val saveRoot by lazy { File(prefs.getSavePath()) }
 
     private val filesAdapter = WorkFilesAdapter(
         onOpen = { FileActions.open(this, it.path) },
         onMore = { item -> showFileMenu(item) }
     )
+    private val commentsAdapter = CommentsAdapter(
+        onOpenMedia = { file -> FileActions.open(this, file.absolutePath) }
+    )
 
     private var work: LibraryWorks.Work? = null
+    private var commentsArchive: WorkComments.Archive? = null
+    private var sortByHot: Boolean = true
+    private var authorOnly: Boolean = false
+    private var searchQuery: String = ""
+    private var fetchingComments: Boolean = false
 
     private val recordListener: (List<DownloadRecord>) -> Unit = { reload() }
 
     /** 等系统删除确认框返回后要收尾的那一批文件，以及删完后要做的事（参数：真正删掉的文件数） */
     private var pendingDelete: List<String> = emptyList()
+    private var pendingDeleteCommentsDir: File? = null
     private var pendingDeleteDone: ((Int) -> Unit)? = null
 
     private val deleteConsentLauncher =
         registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
-            // 用户在系统弹窗里可能只勾了一部分，也可能直接取消：以磁盘上还剩什么为准
             val paths = pendingDelete
+            val cDir = pendingDeleteCommentsDir
             val done = pendingDeleteDone
             pendingDelete = emptyList()
+            pendingDeleteCommentsDir = null
             pendingDeleteDone = null
-            finishDelete(paths, done)
+            finishDelete(paths, cDir, done)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -81,7 +102,6 @@ class WorkDetailActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         binding.toolbar.title = "作品"
-        // 主题是 NoActionBar：返回箭头自己画，颜色跟随主题的前景色
         AppCompatResources.getDrawable(this, androidx.appcompat.R.drawable.abc_ic_ab_back_material)?.let {
             val wrapped = DrawableCompat.wrap(it.mutate())
             DrawableCompat.setTint(
@@ -96,9 +116,45 @@ class WorkDetailActivity : AppCompatActivity() {
         binding.recyclerFiles.layoutManager = GridLayoutManager(this, 2)
         binding.recyclerFiles.adapter = filesAdapter
         (binding.recyclerFiles.itemAnimator as? DefaultItemAnimator)?.supportsChangeAnimations = false
+
+        binding.recyclerComments.layoutManager = LinearLayoutManager(this)
+        binding.recyclerComments.adapter = commentsAdapter
+        (binding.recyclerComments.itemAnimator as? DefaultItemAnimator)?.supportsChangeAnimations = false
+
         binding.btnOpenFolder.setOnClickListener {
             work?.let { FileActions.openFolder(this, it.dir) }
         }
+
+        // 双 Tab 切换：文件 / 评论
+        binding.tabWorkDetail.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val showComments = checkedId == R.id.btn_tab_comments
+            binding.layoutTabFiles.visibility = if (showComments) View.GONE else View.VISIBLE
+            binding.layoutTabComments.visibility = if (showComments) View.VISIBLE else View.GONE
+        }
+
+        // 评论工具条：排序、仅看作者、搜索、拉取/更新、分享
+        binding.btnCommentSort.setOnClickListener {
+            sortByHot = !sortByHot
+            binding.btnCommentSort.text = if (sortByHot) "按热度 ▾" else "按时间 ▾"
+            renderComments()
+        }
+        binding.btnCommentAuthor.setOnClickListener {
+            authorOnly = !authorOnly
+            binding.btnCommentAuthor.text = if (authorOnly) "✓ 仅看作者" else "仅看作者"
+            renderComments()
+        }
+        binding.editCommentSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                searchQuery = s?.toString().orEmpty()
+                renderComments()
+            }
+        })
+        binding.btnCommentFetch.setOnClickListener { fetchComments() }
+        binding.btnCommentsEmptyFetch.setOnClickListener { fetchComments() }
+        binding.btnCommentShare.setOnClickListener { shareComments() }
     }
 
     override fun onStart() {
@@ -111,21 +167,26 @@ class WorkDetailActivity : AppCompatActivity() {
         recordStore.removeListener(recordListener)
     }
 
-    /** 从下载记录与磁盘重新归并出这个作品；记录一变就会走到这里 */
+    /** 从下载记录与磁盘重新归并出这个作品并读取其评论档案；记录一变就会走到这里 */
     private fun reload() {
         val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
         lifecycleScope.launch {
-            val current = withContext(Dispatchers.IO) {
-                LibraryWorks.build(recordStore.getRecords(), saveRoot).firstOrNull { it.token == token }
+            val pair = withContext(Dispatchers.IO) {
+                val current = LibraryWorks.build(recordStore.getRecords(), saveRoot)
+                    .firstOrNull { it.token == token }
+                val archive = current?.dir?.takeIf { it.isNotBlank() }?.let { WorkComments.load(File(it)) }
+                current to archive
             }
             if (isFinishing || isDestroyed) return@launch
+            val current = pair.first
             if (current == null) {
-                // 作品的文件已经全部删掉
                 finish()
                 return@launch
             }
             work = current
+            commentsArchive = pair.second
             bind(current)
+            renderComments()
         }
     }
 
@@ -134,26 +195,169 @@ class WorkDetailActivity : AppCompatActivity() {
         binding.toolbar.title = title
         binding.tvDetailTitle.text = title
         val date = PublishTime.dateText(w.publishTimeMs)
+        val savedComments = commentsArchive?.savedItemCount() ?: w.commentCount
         binding.tvDetailMeta.text = listOf(
-            w.platform.displayName, w.author, if (date.isBlank()) "" else "发布 $date", "${w.files.size} 个文件"
+            w.platform.displayName,
+            w.author,
+            if (date.isBlank()) "" else "发布 $date",
+            "${w.files.size} 个文件",
+            if (savedComments > 0) "$savedComments 条评论" else ""
         ).filter { it.isNotBlank() }.joinToString(" · ")
         binding.tvDetailDir.text = w.dir
-        binding.tvFilesTitle.text = "文件（${w.files.size}）"
+        binding.btnTabFiles.text = "文件（${w.files.size}）"
+        binding.btnTabComments.text = if (savedComments > 0) "评论（$savedComments）" else "评论"
         filesAdapter.submit(w.files, w.platform)
+    }
+
+    // ==================== 评论展示与拉取 ====================
+
+    private fun renderComments() {
+        val w = work ?: return
+        val archive = commentsArchive
+        val isDouyin = w.platform == Platform.DOUYIN
+        val hasComments = archive != null && archive.comments.isNotEmpty()
+
+        binding.cardCommentToolbar.visibility = if (isDouyin || hasComments) View.VISIBLE else View.GONE
+        binding.btnCommentFetch.visibility = if (isDouyin) View.VISIBLE else View.GONE
+        binding.btnCommentFetch.isEnabled = !fetchingComments
+        binding.btnCommentFetch.text = when {
+            fetchingComments -> "拉取中…"
+            hasComments -> "更新评论"
+            else -> "拉取评论"
+        }
+        binding.btnCommentShare.visibility = if (hasComments) View.VISIBLE else View.GONE
+        binding.inputCommentSearch.visibility = if (hasComments) View.VISIBLE else View.GONE
+        binding.btnCommentSort.visibility = if (hasComments) View.VISIBLE else View.GONE
+        binding.btnCommentAuthor.visibility = if (hasComments) View.VISIBLE else View.GONE
+
+        if (!fetchingComments) {
+            if (archive != null) {
+                val timeText = if (archive.fetchedAt > 0L) TIME_FMT.format(Date(archive.fetchedAt)) else ""
+                val mediaCnt = archive.savedMediaCount()
+                binding.tvCommentsStatus.visibility = View.VISIBLE
+                binding.tvCommentsStatus.text = buildString {
+                    append("已保存 ${archive.comments.size} 条主评 / 共 ${archive.savedItemCount()} 条含回复")
+                    if (archive.totalCount > 0) append("（平台共 ${WorkComments.formatCount(archive.totalCount.toLong())}）")
+                    if (mediaCnt > 0) append(" · 配图 $mediaCnt 张")
+                    if (timeText.isNotBlank()) append(" · 更新于 $timeText")
+                }
+            } else {
+                binding.tvCommentsStatus.visibility = View.GONE
+            }
+        }
+
+        if (!hasComments) {
+            commentsAdapter.submit(emptyList(), File(w.dir), w.platform)
+            binding.recyclerComments.visibility = View.GONE
+            binding.layoutCommentsEmpty.visibility = View.VISIBLE
+            binding.tvCommentsEmptyHint.text = when {
+                !isDouyin -> "当前版本仅支持自动抓取抖音作品的评论"
+                archive != null -> "该作品暂无评论"
+                else -> "还没有保存评论\n拉取后会自动在作品文件夹生成 comments.json、comments.txt 与评论配图"
+            }
+            binding.btnCommentsEmptyFetch.visibility = if (isDouyin) View.VISIBLE else View.GONE
+            binding.btnCommentsEmptyFetch.isEnabled = !fetchingComments
+            binding.btnCommentsEmptyFetch.text = if (fetchingComments) "正在拉取评论…" else "立即拉取抖音评论"
+            return
+        }
+
+        val filtered = WorkComments.filterAndSort(
+            archive!!.comments,
+            sortByHot = sortByHot,
+            authorOnly = authorOnly,
+            query = searchQuery
+        )
+        if (filtered.isEmpty()) {
+            commentsAdapter.submit(emptyList(), File(w.dir), w.platform)
+            binding.recyclerComments.visibility = View.GONE
+            binding.layoutCommentsEmpty.visibility = View.VISIBLE
+            binding.tvCommentsEmptyHint.text = "没有匹配的评论"
+            binding.btnCommentsEmptyFetch.visibility = View.GONE
+        } else {
+            binding.layoutCommentsEmpty.visibility = View.GONE
+            binding.recyclerComments.visibility = View.VISIBLE
+            commentsAdapter.submit(filtered, File(w.dir), w.platform)
+        }
+    }
+
+    private fun fetchComments() {
+        val w = work ?: return
+        if (fetchingComments) return
+        if (w.platform != Platform.DOUYIN) {
+            Toast.makeText(this, "当前仅支持抓取抖音作品的评论", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val awemeId = downloadManager.resolveDouyinAwemeId(w)
+        if (awemeId.isNullOrBlank()) {
+            Toast.makeText(this, "无法识别该作品的抖音 ID，请尝试重新下载该作品后再拉取评论", Toast.LENGTH_LONG).show()
+            return
+        }
+        val dir = File(w.dir)
+        fetchingComments = true
+        binding.tvCommentsStatus.visibility = View.VISIBLE
+        binding.tvCommentsStatus.text = "正在拉取抖音评论…"
+        renderComments()
+
+        lifecycleScope.launch {
+            try {
+                val limit = prefs.getCommentLimit()
+                val res = DouyinCommentFetcher().fetchAndSave(
+                    awemeId = awemeId,
+                    workToken = w.token,
+                    workDir = dir,
+                    workTitle = w.title,
+                    workAuthor = w.author,
+                    maxComments = limit,
+                    activity = this@WorkDetailActivity,
+                    onProgress = { msg ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                binding.tvCommentsStatus.visibility = View.VISIBLE
+                                binding.tvCommentsStatus.text = msg
+                            }
+                        }
+                    }
+                )
+                if (isFinishing || isDestroyed) return@launch
+                if (res.archive != null) {
+                    commentsArchive = res.archive
+                    bind(w.copy(mediaId = awemeId, commentCount = res.archive.savedItemCount()))
+                    val imgHint = if (res.downloadedImages > 0) "，配图 ${res.downloadedImages} 张" else ""
+                    Toast.makeText(
+                        this@WorkDetailActivity,
+                        "已保存 ${res.archive.savedItemCount()} 条评论$imgHint",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    binding.tvCommentsStatus.visibility = View.VISIBLE
+                    binding.tvCommentsStatus.text = "拉取失败：${res.error}"
+                    Toast.makeText(this@WorkDetailActivity, res.error.ifBlank { "拉取评论失败" }, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                fetchingComments = false
+                if (!isFinishing && !isDestroyed) renderComments()
+            }
+        }
+    }
+
+    private fun shareComments() {
+        val w = work ?: return
+        val archive = commentsArchive ?: return
+        val dir = File(w.dir)
+        val txt = WorkComments.txtFile(dir)
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                if (!txt.exists()) WorkComments.save(dir, archive)
+            }
+            if (!isFinishing && !isDestroyed) {
+                FileActions.share(this@WorkDetailActivity, txt.absolutePath)
+            }
+        }
     }
 
     // ==================== 删除 ====================
 
-    /**
-     * 删除文件。App 自己创建的文件直接删。清除过应用数据之后、或者文件是别处拷来的，
-     * 系统不再认它们归本 App 所有（靠媒体权限仍然看得到），直接删会被静默拒绝。
-     * 这类文件先试系统的删除确认框（MediaStore.createDeleteRequest，Android 11+，不需要额外权限，
-     * 但只接受图片 / 视频 / 音频这类媒体项——保存在 Download 目录下的文件通常不算）；
-     * 走不通就如实告诉用户原因，请他用文件管理器删除。这里没有申请「所有文件访问」权限。
-     *
-     * @param done 删完以后在主线程执行，参数是真正删掉的文件数（用户取消系统确认框时为 0）
-     */
-    private fun deleteFiles(paths: List<String>, done: (Int) -> Unit) {
+    private fun deleteFiles(paths: List<String>, commentsDirToClean: File? = null, done: (Int) -> Unit) {
         if (paths.isEmpty()) {
             done(0)
             return
@@ -161,12 +365,11 @@ class WorkDetailActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val denied = withContext(Dispatchers.IO) { paths.filter { !File(it).delete() && File(it).exists() } }
             if (denied.isEmpty()) {
-                finishDelete(paths, done)
+                finishDelete(paths, commentsDirToClean, done)
                 return@launch
             }
             val sender = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) deleteRequestOf(denied) else null
             if (sender == null) {
-                // 原因只在这里说明一次；直接删掉的那几个照常收尾，不再回调（避免重复提示）
                 android.app.AlertDialog.Builder(this@WorkDetailActivity)
                     .setTitle("有 ${denied.size} 个文件无法删除")
                     .setMessage(
@@ -175,29 +378,27 @@ class WorkDetailActivity : AppCompatActivity() {
                     )
                     .setPositiveButton("知道了", null)
                     .show()
-                finishDelete(paths, null)
+                finishDelete(paths, null, null)
                 reload()
             } else {
                 pendingDelete = paths
+                pendingDeleteCommentsDir = commentsDirToClean
                 pendingDeleteDone = done
                 deleteConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
             }
         }
     }
 
-    /**
-     * 删除收尾：以磁盘为准统计真正删掉的，从下载记录里去掉对应条目，
-     * 作品目录空了就一并删掉，最后执行调用方的收尾动作。
-     * 在下载记录里的作品，记录变化会触发 [recordListener] → [reload]；只凭磁盘列出来的作品没有记录，
-     * 所以收尾动作里都再 [reload] 一次，页面跟着磁盘走。
-     */
-    private fun finishDelete(paths: List<String>, done: ((Int) -> Unit)?) {
+    private fun finishDelete(paths: List<String>, commentsDirToClean: File?, done: ((Int) -> Unit)?) {
         lifecycleScope.launch {
             val count = withContext(Dispatchers.IO) {
                 val gone = paths.filter { !File(it).exists() }
                 dropFromRecords(gone.toSet())
+                // 删除整个作品且全部媒体文件已删掉时，顺手把评论文件与 comments_media/ 一并清干净
+                if (commentsDirToClean != null && gone.size == paths.size) {
+                    WorkComments.deleteAll(commentsDirToClean)
+                }
                 gone.mapNotNull { File(it).parentFile }.distinct().forEach { dir ->
-                    // 只动带作品标识的作品目录；目录里还有本 App 看不见的文件时系统不会让删
                     if (WorkLayout.tokenOf(dir.name) != null && dir.list()?.isEmpty() == true) dir.delete()
                 }
                 gone.size
@@ -206,7 +407,6 @@ class WorkDetailActivity : AppCompatActivity() {
         }
     }
 
-    /** 系统删除确认框需要的 IntentSender；这些文件在媒体库里查不到时返回 null */
     private fun deleteRequestOf(paths: List<String>): android.content.IntentSender? {
         val resolver = contentResolver
         val collection = MediaStore.Files.getContentUri("external_primary")
@@ -224,7 +424,6 @@ class WorkDetailActivity : AppCompatActivity() {
             .getOrNull()
     }
 
-    /** 下载记录里指向这些文件的条目移除（条目去光的记录整条删掉） */
     private fun dropFromRecords(paths: Set<String>) {
         if (paths.isEmpty()) return
         recordStore.getRecords().forEach { old ->
@@ -262,24 +461,26 @@ class WorkDetailActivity : AppCompatActivity() {
     private fun onMenuItemSelected(item: MenuItem): Boolean {
         val w = work ?: return false
         when (item.itemId) {
-            R.id.action_delete_work -> confirm(
-                "删除作品",
-                "删除这个作品的 ${w.files.size} 个文件？删除后无法恢复。"
-            ) {
-                val paths = w.files.map { it.path }
-                deleteFiles(paths) { count ->
-                    Toast.makeText(
-                        this,
-                        when {
-                            // 一个都没删：要么用户取消了系统确认框，要么系统不允许（原因已经提示过）
-                            count == 0 -> return@deleteFiles
-                            count < paths.size -> "已删除 $count 个文件，其余系统不允许本应用删除，可以用文件管理器删除"
-                            else -> "已删除 $count 个文件"
-                        },
-                        if (count < paths.size) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
-                    ).show()
-                    // 文件全删光了作品就不在了，reload 会关掉这个页面；删掉一部分就留在页面上看剩下的
-                    reload()
+            R.id.action_delete_work -> {
+                val hasComments = commentsArchive != null || WorkComments.jsonFile(File(w.dir)).exists()
+                val commentNote = if (hasComments) "及已保存的评论" else ""
+                confirm(
+                    "删除作品",
+                    "删除这个作品的 ${w.files.size} 个文件$commentNote？删除后无法恢复。"
+                ) {
+                    val paths = w.files.map { it.path }
+                    deleteFiles(paths, commentsDirToClean = File(w.dir)) { count ->
+                        Toast.makeText(
+                            this,
+                            when {
+                                count == 0 -> return@deleteFiles
+                                count < paths.size -> "已删除 $count 个文件，其余系统不允许本应用删除，可以用文件管理器删除"
+                                else -> "已删除 $count 个文件$commentNote"
+                            },
+                            if (count < paths.size) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                        ).show()
+                        reload()
+                    }
                 }
             }
 
@@ -299,6 +500,7 @@ class WorkDetailActivity : AppCompatActivity() {
 
     companion object {
         private const val EXTRA_TOKEN = "token"
+        private val TIME_FMT = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
 
         /** 打开某个作品的详情；[token] 是作品库里的定位键（[LibraryWorks.Work.token]） */
         fun start(context: Context, token: String) {

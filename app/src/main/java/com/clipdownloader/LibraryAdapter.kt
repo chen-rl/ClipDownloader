@@ -46,6 +46,12 @@ class LibraryAdapter(
         b.tvTitle.text = work.title.ifBlank { "作品" }
         b.tvType.text = "${work.platform.displayName} · ${work.typeLabel}"
         b.tvFiles.text = "${work.files.size} 个文件"
+        if (work.commentCount > 0) {
+            b.tvComments.visibility = android.view.View.VISIBLE
+            b.tvComments.text = "评 ${com.clipdownloader.model.WorkComments.formatCount(work.commentCount.toLong())}"
+        } else {
+            b.tvComments.visibility = android.view.View.GONE
+        }
         b.tvMeta.text = listOf(work.author, PublishTime.dateText(work.publishTimeMs))
             .filter { it.isNotBlank() }
             .joinToString(" · ")

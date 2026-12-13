@@ -7,7 +7,7 @@
 | 功能 | 说明 |
 |------|------|
 | 首页解析下载 | 粘贴链接或整段分享文案 → 解析 → 勾选媒体 + 选画质 → 下载 |
-| 博主主页批量下载 | 粘贴 B站 / 抖音 / 快手 的主页地址或分享短链，批量下载全部作品（增量去重，已下载的自动跳过）。抖音需在应用内登录网页版后才能翻页获取全部，游客身份只返回最新作品 |
+| 博主主页批量下载 | 粘贴 B站 / 抖音 / 快手 的主页地址或分享短链，批量下载全部作品（增量去重，已下载的自动跳过）。下载过的博主自动记入「已下载的博主」，支持单博主一键「拉新」、顶部「全部拉新」与安全分页早停（清空历史记录不丢博主）。抖音需在应用内登录网页版后才能翻页获取全部，游客身份只返回最新作品 |
 | 分享到本应用 | 分享菜单选「下载到本机」，或选中文字后用 `PROCESS_TEXT`，即使不打开首页也能直接解析 |
 | 复制后自动解析 | 复制链接后打开 App 自动读取剪贴板并解析（`打开时自动读剪贴板` 可关闭） |
 | 实况图（动图）保存 | 平台侧的 live 图（抖音 / 小红书图集中的动图）保存为「`_NN.mp4` 视频 + `_NN_cover.jpg` 静态原图」两个文件，同序号配对，在列表里标注为「动图」 |
@@ -16,7 +16,8 @@
 | 按平台分文件夹 | 可开关；开=按平台（或博主名）分文件夹，关=全部直接存根目录 |
 | 一个作品一个文件夹 | 文件夹名「发布日期_作品文案_作品标识」，文件名只有「作品文案_作品标识」：视频 `….mp4`（另存封面 `…_01_cover.jpg`），图集 `…_01.jpg`、`…_02.jpg`，实况 `…_02.mp4` + `…_02_cover.jpg`。命名规则借鉴 DYDownloader（只借鉴规则，代码独立实现） |
 | 图集背景音乐 | 默认不下载（设置里可打开）；首页解析列表里的音乐条目默认不勾选，手动勾上仍会下载 |
-| 作品库 | 底部「作品库」页签：已下载的作品按封面卡片墙排列（两列），每张卡片是封面、平台与类型、文件数、文案、作者和发布日期；点开看这个作品的全部文件，可以打开、分享、删除单个文件，或删除整个作品。作品库以磁盘上的文件为准，清空下载记录不会让它变空，文件删了作品才消失 |
+| 作品库 | 底部「作品库」页签：已下载的作品按封面卡片墙排列（两列），每张卡片是封面、平台与类型、文件数、评论数角标、文案、作者和发布日期；点开作品详情以「文件 / 评论」双页签浏览，支持打开、分享、删除单个文件或整个作品（连同评论）。作品库以磁盘上的文件为准，清空下载记录不会让它变空，文件删了作品才消失 |
+| 抖音评论与配图归档 | 抖音作品支持保存一级评论、二级楼中楼回复及评论配图/表情贴纸到作品目录（`comments.json` + 记事本直接可读的 `comments.txt` + `comments_media/`）。支持设置页开启「下载时同时保存评论」自动归档（可调上限），也可在作品详情页随时手动拉取/更新、按热度/时间排序、仅看作者、离线搜索与分享 |
 | 解析通道可选 | 国内/国外分别走本地解析器或云端通道；云端通道可增删、可指定每个通道支持的平台 |
 | 下载页 | 实时进度 + 历史记录，支持重新下载、清除失败项 |
 | 仅 WiFi 下载 | 可选，避免消耗流量 |
@@ -57,14 +58,17 @@ ClipDownloader/
         │   ├── DownloadResultActivity.kt     # 下载完成通知点击跳转
         │   ├── DownloadsAdapter.kt           # 下载页列表（进度 / 历史）
         │   ├── MediaPickAdapter.kt           # 解析结果勾选列表
-        │   ├── LibraryAdapter.kt             # 作品库卡片墙（一个作品一张卡片）
-        │   ├── WorkDetailActivity.kt         # 作品详情：这个作品的全部文件（打开 / 分享 / 删除）
+        │   ├── LibraryAdapter.kt             # 作品库卡片墙（一个作品一张卡片，含评论数角标）
+        │   ├── WorkDetailActivity.kt         # 作品详情：「文件 / 评论」双页签（打开 / 分享 / 删除 / 拉取与浏览评论）
+        │   ├── CommentsAdapter.kt            # 作品详情评论列表（楼中楼折叠展开 / 评论配图 / 长按复制）
+        │   ├── SavedProfilesAdapter.kt       # 主页下载「已下载的博主」列表（单条拉新 / 手动解析 / 全量扫描 / 移出）
         │   ├── download/
         │   │   ├── DownloadManager.kt         # 下载调度中心（全局单例，含批量状态与并发控制）
         │   │   ├── PlatformParser.kt          # 链接识别 → Platform 枚举
         │   │   ├── ParsedMedia 相关模型       # 见 model/
         │   │   ├── DouyinParser.kt            # 抖音
-        │   │   ├── DouyinUserParser.kt        # 抖音博主主页（桌面站作品接口：签名请求 + 翻页）
+        │   │   ├── DouyinUserParser.kt        # 抖音博主主页（桌面站作品接口：签名请求 + 翻页 + 增量早停）
+        │   │   ├── DouyinCommentFetcher.kt    # 抖音作品评论（v1 一级评论 / v2 二级回复 + 配图与贴纸本地下载）
         │   │   ├── DouyinWebCookieSeeder.kt   # 抖音网页身份：WebView 取 ttwid / UIFID_TEMP，登录态判断
         │   │   ├── sign/                      # 抖音网页端签名，纯 Kotlin（移植来源见 THIRD_PARTY_NOTICES.md）
         │   │   │   ├── Sm3.kt                 # 国密 SM3 哈希
@@ -88,10 +92,13 @@ ClipDownloader/
         │   │   ├── DownloadRecord.kt          # 下载记录 / 批量状态模型
         │   │   ├── PublishTime.kt             # 作品发布时间的归一与展示（纯 Kotlin）
         │   │   ├── WorkLayout.kt              # 落盘排版规则：目录名 / 文件名 / 序号与实况配对（纯 Kotlin）
-        │   │   └── LibraryWorks.kt            # 作品库：把下载记录与磁盘文件归并成作品（纯 Kotlin）
+        │   │   ├── LibraryWorks.kt            # 作品库：把下载记录与磁盘文件归并成作品（纯 Kotlin）
+        │   │   ├── SavedProfile.kt            # 已下载博主模型：规范主页链 / 老记录迁移 / 增量早停判据（纯 Kotlin）
+        │   │   └── WorkComments.kt            # 作品评论归档：JSON/TXT 落盘 / 按 ID 增量合并 / 排序筛选（纯 Kotlin）
         │   ├── util/
         │   │   ├── PreferencesManager.kt      # SharedPreferences 封装 + 云端通道默认定义
         │   │   ├── DownloadRecordStore.kt     # 下载历史（JSON 持久化，异步写 / 内存读）
+        │   │   ├── SavedProfileStore.kt       # 已下载博主持久化（filesDir/saved_profiles.json，独立于下载历史）
         │   │   ├── LogFile.kt                 # 日志文件（单后台线程写入）
         │   │   ├── ThumbLoader.kt             # 统一缩略图加载（本地优先 + 带 Referer）
         │   │   └── FileActions.kt             # 打开 / 分享 / 定位已下载文件所在文件夹（下载页与作品详情共用）
@@ -110,12 +117,14 @@ ClipDownloader/
             │   ├── item_setting.xml           # 设置行（标题 + 摘要 + 箭头），被设置页 include
             │   ├── item_platform_channel.xml  # 平台首选通道行（代码动态生成）
             │   ├── item_library_work.xml      # 作品库卡片
-            │   ├── activity_work_detail.xml   # 作品详情
-            │   └── item_work_file.xml         # 作品详情里的文件卡片
+            │   ├── activity_work_detail.xml   # 作品详情（文件 / 评论双页签）
+            │   ├── item_work_file.xml         # 作品详情里的文件卡片
+            │   ├── item_comment.xml           # 作品详情评论条目（含配图与楼中楼回复）
+            │   └── item_saved_profile.xml     # 主页下载「已下载的博主」条目
             ├── menu/
             │   ├── menu_bottom_nav.xml        # 底部导航：首页 / 下载 / 主页下载 / 作品库 / 设置
             │   └── menu_work_detail.xml       # 作品详情右上角菜单（删除作品）
-            ├── drawable/                      # bg_badge / ic_music / ic_notification / ic_library / ic_launcher_foreground
+            ├── drawable/                      # bg_badge / bg_reply_box / ic_music / ic_notification / ic_library / ic_launcher_foreground
             ├── mipmap-anydpi-v26/             # 自适应图标
             ├── values/                        # colors / strings / themes / ids
             ├── values-night/colors.xml        # 深色模式
@@ -126,6 +135,8 @@ ClipDownloader/
         ├── java/com/clipdownloader/model/WorkLayoutTest.kt                   # 落盘排版：命名 / 序号 / 标识识别 / 覆盖替换范围
         ├── java/com/clipdownloader/model/LibraryWorksTest.kt                 # 作品库归并（新旧两版文件名、只凭磁盘列出作品）
         ├── java/com/clipdownloader/model/DownloadRecordTest.kt               # 下载记录按文件裁剪
+        ├── java/com/clipdownloader/model/SavedProfilesTest.kt                # 已保存博主规范化 / 老记录迁移 / 分页早停判据
+        ├── java/com/clipdownloader/model/WorkCommentsTest.kt                 # 作品评论落盘 / TXT 排版 / 增量合并 / 排序筛选
         └── resources/douyin_signing_golden.json                               # 由参考实现生成的向量
 ```
 
@@ -142,7 +153,7 @@ ClipDownloader/
 ```bash
 ./gradlew assembleRelease    # APK 输出到 app/build/outputs/apk/release/
 ./gradlew assembleDebug      # 调试版 APK
-./gradlew testDebugUnitTest  # 单元测试（抖音签名 / 发布时间 / 落盘排版 / 作品库 / 下载记录）
+./gradlew testDebugUnitTest  # 单元测试（抖音签名 / 发布时间 / 落盘排版 / 作品库 / 下载记录 / 已保存博主 / 评论归档）
 ```
 
 APK 文件名固定为 `ClipDownloader_v{versionName}.apk`。若走命令行构建，需设置 `ANDROID_HOME` 环境变量，或在 `local.properties` 里写好 `sdk.dir`（注意用正斜杠）。
@@ -171,7 +182,8 @@ push 到 `main` 或发起 PR 时触发，跑一次 `assembleDebug` 确认能编�
 5. **抖音主页**：不登录时只能拿到博主的最新作品（平台对游客只开放首页）。点「登录抖音」在应用内扫码或用手机号登录网页版，再重新解析即可获取全部；登录态保存在应用内，可随时点同一按钮退出
 6. 下载的文件默认保存在 `/storage/emulated/0/Download/ClipDownloader/`，开启「保存到平台独立文件夹」后按平台（或博主名）分子目录；每个作品单独一个文件夹，形如 `Douyin/博主名/2026-11-17_作品文案_标识/`，里面的文件名是 `作品文案_标识_01.jpg` 这种。同一作品从任何入口下载标识都一致，已下载过的作品不会再下一份
 7. **发布时间**：抖音、B站的作品会把发布日期记在作品文件夹名的最前面（`2026-11-17_作品文案_标识`），下载记录卡片底部显示「发布 2026-11-17」（主页批量显示日期范围），图片的拍摄时间也写成发布时间。平台没给时间、或作品经云端通道解析时，这部分不显示，文件夹名也不带日期
-8. **作品库**：底部「作品库」页签按作品浏览已下载的内容。点一张卡片进入作品详情，点文件打开，长按分享或删除，右上角菜单删除整个作品（连同文件）。旧版本下载的平铺文件、清空记录之前下载的文件也会列出来
+8. **作品库与评论**：底部「作品库」页签按作品浏览已下载的内容，已保存评论的作品卡片右下角显示 `评 N`。点一张卡片进入作品详情，可在「文件」与「评论」两个页签之间切换；抖音作品支持在设置页开启自动保存评论，或在评论页签随时手动拉取/更新、搜索、筛选「仅看作者」、分享 `comments.txt`。旧版本下载的平铺文件、清空记录之前下载的文件也会列出来
+9. **主页一键拉新**：在「主页下载」下载过的博主会自动记入「已下载的博主」（清空下载历史也不会丢失）。点单行「拉新」或顶部「全部拉新」即可增量拉取最新作品并按最高画质自动下载，已下载或删掉的旧作品不会重下；长按或点 `⋮` 可手动选画质解析、全量重新扫描或移出列表
 
 ### 实况图（动图）处理规则
 
