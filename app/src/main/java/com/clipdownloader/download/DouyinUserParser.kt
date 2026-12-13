@@ -49,6 +49,14 @@ class DouyinUserParser {
     var guestLimited: Boolean = false
         private set
 
+    /** 本次增量拉新因整页作品均已下载而提前停止翻页 */
+    var earlyStopped: Boolean = false
+        private set
+
+    /** 分页中途发生错误提前返回（列表不完整，不能标记为已完整拉取） */
+    var truncated: Boolean = false
+        private set
+
     private val cookieManager = java.net.CookieManager()
 
     private val client = OkHttpClient.Builder()
@@ -66,18 +74,23 @@ class DouyinUserParser {
 
     /**
      * @param activity 用于创建 WebView 取抖音网页身份；为 null 时跳过通道 1（只有兜底通道）
+     * @param isWorkKnown 增量拉新早停判据（传入作品 aweme_id 返回是否已下载过）；
+     *        为 null 时全量翻页，非 null 且整页作品都已下载时提前停止翻页
      */
     suspend fun listVideos(
         secUid: String,
         maxPages: Int = 20,
         activity: Activity? = null,
+        isWorkKnown: ((String) -> Boolean)? = null
     ): UserWorks? = withContext(Dispatchers.IO) {
         lastError = ""
         guestLimited = false
+        earlyStopped = false
+        truncated = false
         try {
             // 通道 1：桌面站作品接口
             if (activity != null) {
-                val viaApi = tryViaDesktopApi(secUid, maxPages, activity)
+                val viaApi = tryViaDesktopApi(secUid, maxPages, activity, isWorkKnown)
                 if (viaApi != null) return@withContext viaApi
             }
 
@@ -155,7 +168,12 @@ class DouyinUserParser {
      * 游客态平台只返回首页（置顶 + 最新若干条），翻页被登录墙截断（has_more=1 但下一页没有
      * aweme_list）；登录后可翻到底。网关以 403 拒绝（身份失效）时强制重新签发身份重试一次。
      */
-    private suspend fun tryViaDesktopApi(secUid: String, maxPages: Int, activity: Activity): UserWorks? {
+    private suspend fun tryViaDesktopApi(
+        secUid: String,
+        maxPages: Int,
+        activity: Activity,
+        isWorkKnown: ((String) -> Boolean)? = null
+    ): UserWorks? {
         val pageUrl = "https://www.douyin.com/user/$secUid"
         var cookie = obtainIdentity(activity, pageUrl, forceRefresh = false) ?: return null
         val loggedIn = DouyinWebCookieSeeder.isLoggedIn(cookie)
@@ -175,6 +193,7 @@ class DouyinUserParser {
                 ?: run {
                     lastError = "抖音网页身份缺少 uifid，请重新解析"
                     LogFile.w(TAG, "cookie 中没有 UIFID/UIFID_TEMP，无法签名")
+                    if (all.isNotEmpty()) truncated = true
                     return if (all.isEmpty()) null else convert(all, author)
                 }
             val signed = signer.signProtectedQuery(buildPostPairs(secUid, cursor, uifid), uifid).query
@@ -186,6 +205,7 @@ class DouyinUserParser {
                 refreshed = true
                 cookie = obtainIdentity(activity, pageUrl, forceRefresh = true) ?: run {
                     lastError = "抖音网页身份已失效，且无法重新获取"
+                    if (all.isNotEmpty()) truncated = true
                     return if (all.isEmpty()) null else convert(all, author)
                 }
                 continue
@@ -197,6 +217,7 @@ class DouyinUserParser {
                     LogFile.w(TAG, "桌面作品接口失败：HTTP $code status=$status")
                     return null
                 }
+                truncated = true
                 LogFile.w(TAG, "桌面作品接口第 $page 页失败（HTTP $code status=$status），返回已取 ${all.size} 个作品")
                 break
             }
@@ -213,16 +234,27 @@ class DouyinUserParser {
                 LogFile.d(TAG, "作品列表结束于第 $page 页（登录态=$loggedIn，游客受限=$guestLimited）")
                 break
             }
+            val pageIds = mutableListOf<String>()
             for (i in 0 until list.length()) {
                 val item = list.optJSONObject(i) ?: continue
                 val id = item.optString("aweme_id")
-                if (id.isNotBlank() && seen.add(id)) all.add(item)
+                if (id.isNotBlank()) {
+                    pageIds.add(id)
+                    if (seen.add(id)) all.add(item)
+                }
             }
             if (author.isBlank()) {
                 author = list.optJSONObject(0)?.optJSONObject("author")?.optString("nickname").orEmpty()
             }
             lastHasMore = json.optInt("has_more", 0) == 1
             val next = json.optLong("max_cursor", 0L)
+            if (isWorkKnown != null &&
+                com.clipdownloader.model.SavedProfiles.shouldStopAfterPage(pageIds, isWorkKnown)
+            ) {
+                earlyStopped = true
+                LogFile.d(TAG, "增量拉新：第 $page 页全部 ${pageIds.size} 个作品均已下载过，提前停止翻页")
+                break
+            }
             if (!lastHasMore || next <= 0L || next == cursor) break
             cursor = next
             page++

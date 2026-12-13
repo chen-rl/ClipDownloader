@@ -235,21 +235,28 @@ private const val LINE_BREAK = "\n"
         platform: Platform,
         rawText: String,
         author: String,
-        avatarUrl: String = ""
+        avatarUrl: String = "",
+        profileId: String = "",
+        onBatchFinished: ((allSucceeded: Boolean) -> Unit)? = null
     ) {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            var allOk = false
             try {
-                processAndDownload(
+                val results = processAndDownload(
                     rawText, platform,
                     preParsed = works,
                     subFolder = author,
                     recordDone = true,
                     isProfile = true,
                     author = author,
-                    avatarUrl = avatarUrl
+                    avatarUrl = avatarUrl,
+                    profileId = profileId
                 )
+                allOk = results.isNotEmpty() && results.all { it.success }
             } catch (e: Exception) {
                 LogFile.e(TAG, "主页批量下载异常", e)
+            } finally {
+                onBatchFinished?.invoke(allOk)
             }
         }
     }
@@ -274,6 +281,7 @@ private const val LINE_BREAK = "\n"
         isProfile: Boolean = false,
         author: String? = null,
         avatarUrl: String? = null,
+        profileId: String = "",
         forceRedownload: Boolean = false,
         preNumbered: Boolean = false
     ): List<DownloadResult> {
@@ -367,7 +375,7 @@ private const val LINE_BREAK = "\n"
         // 单作品=BV号/aweme id 等链接里的作品 id，记录归档与列表展示用。
         // 纯跳过（全部已存在）时 mediaList 里带着解析器给的 mediaId，
         // workIdOf 走链接提取兜底可能为空，先用 mediaId 顶——否则纯跳过记录不显示作品 ID
-        batch.workId = if (isProfile) profileIdOf(platform, shareText)
+        batch.workId = if (isProfile) profileId.ifBlank { profileIdOf(platform, shareText) }
             else mediaList.firstNotNullOfOrNull { m -> m.mediaId.trim().takeIf { it.isNotBlank() } }
                 ?: mediaList.firstNotNullOfOrNull { workIdOf(it) } ?: ""
         val total = mediaList.size
@@ -1212,8 +1220,8 @@ private const val LINE_BREAK = "\n"
     ): DownloadResult {
         val dir = workDirOf(batch, media)
         val stem = WorkLayout.numbered(fileStem(batch, media), media.partNo)
-        val tmpVideo = File(context.cacheDir, "cd_live_v_${System.currentTimeMillis()}_$index.mp4")
-        val tmpCover = File(context.cacheDir, "cd_live_c_${System.currentTimeMillis()}_$index.tmp")
+        val tmpVideo = File(context.cacheDir, "cd_live_v_${batch.batchId}_${System.currentTimeMillis()}_$index.mp4")
+        val tmpCover = File(context.cacheDir, "cd_live_c_${batch.batchId}_${System.currentTimeMillis()}_$index.tmp")
 
         LogFile.d(TAG, "下载实况图 [$index] 视频与原图")
         val videoErr = downloadToFile(batch, videoUrl, tmpVideo, media.originalUrl)
@@ -1314,7 +1322,7 @@ private const val LINE_BREAK = "\n"
     ): DownloadResult {
         val dir = workDirOf(batch, media)
         val base = fileStem(batch, media)
-        val tmp = File(context.cacheDir, "cd_video_${System.currentTimeMillis()}_$index.tmp")
+        val tmp = File(context.cacheDir, "cd_video_${batch.batchId}_${System.currentTimeMillis()}_$index.tmp")
 
         val downloadError = downloadToFile(batch, url, tmp, media.originalUrl)
         if (downloadError != null) {
@@ -1358,7 +1366,7 @@ private const val LINE_BREAK = "\n"
     /** 视频封面：存成与视频同序号的 `_NN_cover.*`，返回落盘路径；拿不到不影响视频本身（返回 null） */
     private fun saveVideoCover(batch: DownloadBatchState, media: ParsedMedia, dir: File, base: String): String? {
         val url = media.coverUrl?.takeIf { it.startsWith("http") } ?: return null
-        val tmp = File(context.cacheDir, "cd_cover_${System.currentTimeMillis()}.tmp")
+        val tmp = File(context.cacheDir, "cd_cover_${batch.batchId}_${System.currentTimeMillis()}.tmp")
         val err = if (batch.cancelRequested.get()) "已取消" else downloadToFile(batch, url, tmp, media.originalUrl)
         if (err != null) {
             tmp.delete()
@@ -1451,7 +1459,7 @@ private const val LINE_BREAK = "\n"
         total: Int
     ): DownloadResult {
         val dir = workDirOf(batch, media)
-        val tmp = File(context.cacheDir, "cd_image_${System.currentTimeMillis()}_$index.tmp")
+        val tmp = File(context.cacheDir, "cd_image_${batch.batchId}_${System.currentTimeMillis()}_$index.tmp")
 
         val downloadError = downloadToFile(batch, url, tmp, media.originalUrl)
         if (downloadError != null) {
@@ -1910,9 +1918,15 @@ private const val LINE_BREAK = "\n"
     }
 
     /** 作品的本地去重标识（写进文件名与目录名，主页解析前过滤已存在作品也用它） */
-    fun workMarkerOf(media: ParsedMedia): String =
+    fun workMarkerOf(media: ParsedMedia): String = sha1Marker(workKeyOf(media))
+
+    /** 按平台与作品 ID 计算本地去重标识（与 [workMarkerOf] 在 mediaId 非空时完全一致，供增量早停判据用） */
+    fun workMarkerOf(platform: Platform, mediaId: String): String =
+        sha1Marker("${platform.name}|id:${mediaId.trim()}")
+
+    private fun sha1Marker(key: String): String =
         java.security.MessageDigest.getInstance("SHA-1")
-            .digest(workKeyOf(media).toByteArray())
+            .digest(key.toByteArray())
             .joinToString("") { "%02x".format(it) }
             .take(10)
 

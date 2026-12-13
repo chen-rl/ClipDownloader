@@ -45,7 +45,9 @@ class DownloadsAdapter(
     /** 主页下载条目：点击缩略图打开下载到的文件夹 */
     private val onOpenFolder: (String) -> Unit,
     /** 强制重新下载（历史记录卡片「重下」按钮，MainActivity 弹覆盖确认） */
-    private val onRedownload: (DownloadRecord) -> Unit = {}
+    private val onRedownload: (DownloadRecord) -> Unit = {},
+    /** 主页下载记录复用：「拉新」按钮直接增量拉取该博主最新作品 */
+    private val onRefreshProfile: (DownloadRecord) -> Unit = {}
 ) : RecyclerView.Adapter<DownloadsAdapter.VH>() {
 
     private val items = mutableListOf<Any>()
@@ -412,12 +414,22 @@ class DownloadsAdapter(
         // 状态行只显示「已完成 / 失败」，数量明细挪到平台徽章右侧统计行
         val status = if (record.success) "已完成" else "失败"
         val counts = recordCountsText(record)
-        // 「重下」按钮：只给保存了原始链接的失败记录（成功/跳过记录用设置开关控制重复下载）
+        // 主页记录显示「拉新」（复用历史主页增量拉取最新作品）；
+        // 普通单作品仅给保存了原始链接的失败记录显示「重下」
+        val canRefreshProfile = record.isProfile &&
+            (!record.shareText.isNullOrBlank() || record.mediaId.isNotBlank())
         val canRedownload = !record.isProfile && !record.shareText.isNullOrBlank() && !record.success
-        b.btnRedownload.visibility = if (canRedownload) View.VISIBLE else View.GONE
-        b.btnRedownload.setOnClickListener { onRedownload(record) }
-        b.btnRedownloadM.visibility = if (canRedownload) View.VISIBLE else View.GONE
-        b.btnRedownloadM.setOnClickListener { onRedownload(record) }
+        val showSecondary = canRefreshProfile || canRedownload
+        val secondaryText = if (canRefreshProfile) "拉新" else "重下"
+        val secondaryClick = View.OnClickListener {
+            if (canRefreshProfile) onRefreshProfile(record) else onRedownload(record)
+        }
+        b.btnRedownload.visibility = if (showSecondary) View.VISIBLE else View.GONE
+        b.btnRedownload.text = secondaryText
+        b.btnRedownload.setOnClickListener(secondaryClick)
+        b.btnRedownloadM.visibility = if (showSecondary) View.VISIBLE else View.GONE
+        b.btnRedownloadM.text = secondaryText
+        b.btnRedownloadM.setOnClickListener(secondaryClick)
 
         // 底部行：左端「发布时间 · 作品 ID」（失败记录显示错误原因），右端整批总大小（只算本批落盘文件）
         // 旧记录没有 publishTimes（Gson 反序列化为 null），回退到首个条目的发布时间

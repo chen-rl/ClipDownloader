@@ -205,8 +205,8 @@ class PreferencesManager(context: Context) {
     fun addBloggerDone(ids: Collection<String>) {
         val set = LinkedHashSet(getBloggerDone())
         set.addAll(ids)
-        // 上限 2000，超出裁掉最早的
-        val trimmed = if (set.size > 2000) set.drop(set.size - 2000).toSet() else set
+        // 上限 10000（支持常追多博主增量拉新），超出裁掉最早的
+        val trimmed = if (set.size > 10000) set.drop(set.size - 10000).toSet() else set
         prefs.edit().putStringSet("blogger_done", trimmed).apply()
     }
 
