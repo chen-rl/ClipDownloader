@@ -132,6 +132,24 @@ class DownloadRecordStore private constructor(context: Context) {
         notifyChanged()
     }
 
+    /** 迁移存储目录后，批量更新所有下载记录里对应的本地路径 */
+    fun remapPaths(pathMap: Map<String, String>) {
+        if (pathMap.isEmpty()) return
+        var changed = false
+        for (i in records.indices) {
+            val old = records[i]
+            val updated = com.clipdownloader.model.StorageVault.remapRecord(old, pathMap)
+            if (updated !== old) {
+                records[i] = updated
+                changed = true
+            }
+        }
+        if (changed) {
+            persist()
+            notifyChanged()
+        }
+    }
+
     fun clear() {
         records.clear()
         persist()

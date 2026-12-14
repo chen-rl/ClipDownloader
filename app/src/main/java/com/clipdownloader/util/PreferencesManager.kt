@@ -239,12 +239,86 @@ class PreferencesManager(context: Context) {
     }
 
     // === 保存路径 ===
-    fun getSavePath(): String =
+    /** 公共保存目录（导出备份或「公共目录」存储模式时使用） */
+    fun getPublicSavePath(): String =
         prefs.getString("save_path", "/storage/emulated/0/Download/ClipDownloader")!!
 
-    fun setSavePath(path: String) {
+    fun setPublicSavePath(path: String) {
         prefs.edit().putString("save_path", path).apply()
     }
+
+    /**
+     * 是否使用应用私有空间（默认 true）：作品、评论与配图落到 `filesDir/vault`，
+     * 系统相册 / 文件管理器 / USB / 其他 App 均不可见；关闭则回落到公共 `Download/ClipDownloader`。
+     */
+    fun isPrivateVaultEnabled(): Boolean = prefs.getBoolean("private_vault", true)
+
+    fun setPrivateVaultEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("private_vault", enabled).apply()
+    }
+
+    /** 应用私有空间的根目录（`filesDir/vault`） */
+    fun privateVaultDir(context: Context): java.io.File =
+        java.io.File(context.applicationContext.filesDir, "vault")
+
+    // === 应用锁 ===
+    fun isAppLockEnabled(): Boolean = prefs.getBoolean("app_lock_enabled", false)
+
+    fun setAppLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("app_lock_enabled", enabled).apply()
+    }
+
+    fun isBiometricUnlockEnabled(): Boolean = prefs.getBoolean("app_lock_biometric", true)
+
+    fun setBiometricUnlockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("app_lock_biometric", enabled).apply()
+    }
+
+    /** 防截屏 / 隐藏最近任务预览（默认 true） */
+    fun isScreenSecureEnabled(): Boolean = prefs.getBoolean("screen_secure", true)
+
+    fun setScreenSecureEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("screen_secure", enabled).apply()
+    }
+
+    fun saveAppLockPin(salt: String, hash: String, length: Int) {
+        prefs.edit()
+            .putString("app_lock_salt", salt)
+            .putString("app_lock_hash", hash)
+            .putInt("app_lock_pin_len", length)
+            .apply()
+    }
+
+    fun getAppLockSalt(): String = prefs.getString("app_lock_salt", "") ?: ""
+
+    fun getAppLockHash(): String = prefs.getString("app_lock_hash", "") ?: ""
+
+    fun getAppLockPinLength(): Int = prefs.getInt("app_lock_pin_len", 0)
+
+    fun clearAppLockPin() {
+        prefs.edit()
+            .remove("app_lock_salt")
+            .remove("app_lock_hash")
+            .remove("app_lock_pin_len")
+            .apply()
+    }
+
+    // === 通知隐私：锁屏 / 通知栏不显示作品标题与文案 ===
+    fun isNotificationPrivate(): Boolean = prefs.getBoolean("notification_private", true)
+
+    fun setNotificationPrivate(enabled: Boolean) {
+        prefs.edit().putBoolean("notification_private", enabled).apply()
+    }
+
+    /**
+     * 当前生效的保存根目录：私有空间（默认）或公共目录（由 [isPrivateVaultEnabled] 决定）。
+     * **注意**：下载落盘、作品库归并、本地去重扫描与评论归档都以它为准。
+     */
+    fun getSavePath(context: Context): String =
+        if (isPrivateVaultEnabled()) privateVaultDir(context).absolutePath else getPublicSavePath()
+
+    /** 兼容旧调用：无 Context 时按公共目录返回（仅用于展示与迁移源判断） */
+    fun getSavePath(): String = getPublicSavePath()
 
     // === 下载设置 ===
     fun isWifiOnly(): Boolean = prefs.getBoolean("wifi_only", false)

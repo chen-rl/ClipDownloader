@@ -1615,12 +1615,10 @@ private const val LINE_BREAK = "\n"
 
     private fun ensureDir(platform: Platform, subFolder: String? = null): File {
         // "按平台独立文件夹保存"关闭时：全部直接存根目录
-        if (!prefs.isPlatformFoldersEnabled()) {
-            val root = File(prefs.getSavePath())
-            if (!root.exists()) root.mkdirs()
-            return root
-        }
-        val base = File(prefs.getSavePath(), platform.folderName)
+        val root = File(prefs.getSavePath(context))
+        if (!root.exists()) root.mkdirs()
+        if (!prefs.isPlatformFoldersEnabled()) return root
+        val base = File(prefs.getSavePath(context), platform.folderName)
         val dir = if (!subFolder.isNullOrBlank()) File(base, sanitize(subFolder)) else base
         if (!dir.exists()) dir.mkdirs()
         return dir
@@ -1666,18 +1664,21 @@ private const val LINE_BREAK = "\n"
      */
     fun existingMarkerFiles(): Map<String, List<String>> {
         val found = linkedMapOf<String, MutableList<String>>()
-        try {
-            val root = File(prefs.getSavePath())
-            if (root.exists()) {
-                // 根 / 平台 / 博主 / 作品目录 / 文件，共 4 层
-                root.walkTopDown().maxDepth(4).filter { it.isFile }.forEach { f ->
-                    WorkLayout.tokenOf(f.name)?.let { token ->
-                        found.getOrPut(token) { mutableListOf() }.add(f.absolutePath)
+        val roots = listOf(prefs.privateVaultDir(context), File(prefs.getPublicSavePath()))
+            .distinctBy { it.absolutePath }
+        for (root in roots) {
+            try {
+                if (root.exists()) {
+                    // 根 / 平台 / 博主 / 作品目录 / 文件，共 4 层
+                    root.walkTopDown().maxDepth(4).filter { it.isFile }.forEach { f ->
+                        WorkLayout.tokenOf(f.name)?.let { token ->
+                            found.getOrPut(token) { mutableListOf() }.add(f.absolutePath)
+                        }
                     }
                 }
+            } catch (e: Exception) {
+                LogFile.w(TAG, "扫描本地已下载标识失败(${root.name}): ${e.message}")
             }
-        } catch (e: Exception) {
-            LogFile.w(TAG, "扫描本地已下载标识失败: ${e.message}")
         }
         return found
     }
@@ -1809,26 +1810,31 @@ private const val LINE_BREAK = "\n"
      */
     private fun deleteOldMarkerFiles(marker: String, keep: Set<String>, newNames: List<String>): List<String> {
         val deleted = mutableListOf<String>()
-        try {
-            File(prefs.getSavePath()).walkTopDown().maxDepth(4)
-                .filter {
-                    it.isFile && it.absolutePath !in keep && WorkLayout.tokenOf(it.name) == marker &&
-                        WorkLayout.isReplacedBy(newNames, it.name)
-                }
-                .forEach { f ->
-                    if (f.delete()) {
-                        deleted.add(f.absolutePath)
-                        LogFile.d(TAG, "覆盖旧文件：${f.name}")
-                        val parent = f.parentFile
-                        if (parent != null && WorkLayout.tokenOf(parent.name) == marker &&
-                            parent.list()?.isEmpty() == true
-                        ) {
-                            parent.delete()
+        val roots = listOf(prefs.privateVaultDir(context), File(prefs.getPublicSavePath()))
+            .distinctBy { it.absolutePath }
+        for (root in roots) {
+            try {
+                if (!root.exists()) continue
+                root.walkTopDown().maxDepth(4)
+                    .filter {
+                        it.isFile && it.absolutePath !in keep && WorkLayout.tokenOf(it.name) == marker &&
+                            WorkLayout.isReplacedBy(newNames, it.name)
+                    }
+                    .forEach { f ->
+                        if (f.delete()) {
+                            deleted.add(f.absolutePath)
+                            LogFile.d(TAG, "覆盖旧文件：${f.name}")
+                            val parent = f.parentFile
+                            if (parent != null && WorkLayout.tokenOf(parent.name) == marker &&
+                                parent.list()?.isEmpty() == true
+                            ) {
+                                parent.delete()
+                            }
                         }
                     }
-                }
-        } catch (e: Exception) {
-            LogFile.w(TAG, "覆盖旧文件失败: ${e.message}")
+            } catch (e: Exception) {
+                LogFile.w(TAG, "覆盖旧文件失败(${root.name}): ${e.message}")
+            }
         }
         return deleted
     }
@@ -2111,6 +2117,8 @@ private const val LINE_BREAK = "\n"
     }
 
     private fun scanFile(file: File) {
+        // 私有空间里的文件不进系统媒体库：相册、微信选图、其他 App 与 USB 均不可见
+        if (prefs.isPrivateVaultEnabled()) return
         try {
             // 显式指定 MIME：让相册立刻识别文件类型，
             // .jpg 的 Motion Photo 需要 image/jpeg 才会被归到「可播放动图」
@@ -2152,9 +2160,11 @@ private const val LINE_BREAK = "\n"
 
     private fun notifyProgress(id: Int, title: String, text: String?) {
         try {
+            val hide = prefs.isNotificationPrivate()
             val n = NotificationCompat.Builder(context, App.CHANNEL_ID_DOWNLOAD)
-                .setContentTitle(title)
-                .setContentText(text ?: "")
+                .setContentTitle(if (hide) "正在保存媒体…" else title)
+                .setContentText(if (hide) "" else (text ?: ""))
+                .setVisibility(if (hide) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setProgress(0, 0, true)
                 .setOngoing(true)
@@ -2181,10 +2191,14 @@ private const val LINE_BREAK = "\n"
                 Intent(context, DownloadResultActivity::class.java),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
+            val hide = prefs.isNotificationPrivate()
+            val displayTitle = if (hide) "保存完成" else title
+            val displayText = if (hide) "内容已保存到隐私空间" else text
             val n = NotificationCompat.Builder(context, App.CHANNEL_ID_RESULT)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setContentTitle(displayTitle)
+                .setContentText(displayText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(displayText))
+                .setVisibility(if (hide) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setAutoCancel(true)
                 .setContentIntent(intent)

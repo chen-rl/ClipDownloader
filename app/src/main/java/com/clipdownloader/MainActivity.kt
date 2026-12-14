@@ -162,6 +162,23 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionStatus()
     }
 
+    /** 迁移时系统删除确认框的返回：用户可能全选 / 部分勾选 / 取消，统一按「公共目录还剩什么」如实汇报 */
+    private val leftoverDeleteLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { _ -> onLeftoverDeleteFinished() }
+
+    /** 应用锁设置 / 验证流程的结果回调：按最终偏好刷新开关与说明文案 */
+    private val lockLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        if (::binding.isInitialized) {
+            val s = binding.viewSettings
+            val enabled = prefs.isAppLockEnabled()
+            if (s.switchAppLock.isChecked != enabled) s.switchAppLock.isChecked = enabled
+            refreshAppLockUi()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -1397,7 +1414,10 @@ class MainActivity : AppCompatActivity() {
         libraryJob?.cancel()
         libraryJob = scope.launch {
             val works = withContext(Dispatchers.IO) {
-                LibraryWorks.build(recordStore.getRecords(), File(prefs.getSavePath()))
+                LibraryWorks.build(
+                    recordStore.getRecords(),
+                    listOf(prefs.privateVaultDir(this@MainActivity), File(prefs.getPublicSavePath()))
+                )
             }
             libraryAdapter.submit(works)
             val has = works.isNotEmpty()
@@ -1412,20 +1432,222 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== 设置页 ====================
 
+    /** 隐私与安全分区的统计文案（公共目录 / 私有空间各有多少作品、占用多大） */
+    private fun refreshStorageSummary() {
+        val s = binding.viewSettings
+        s.settingSavePath.tvSettingSummary.text = if (prefs.isPrivateVaultEnabled()) {
+            "应用私有空间（相册、文件管理器与其他 App 不可见）"
+        } else {
+            prefs.getPublicSavePath()
+        }
+        scope.launch {
+            val (vaultMedia, vaultBytes) = withContext(Dispatchers.IO) {
+                com.clipdownloader.model.StorageVault.statsOf(prefs.privateVaultDir(this@MainActivity))
+            }
+            val (pubMedia, pubBytes) = withContext(Dispatchers.IO) {
+                com.clipdownloader.model.StorageVault.statsOf(File(prefs.getPublicSavePath()))
+            }
+            if (isFinishing || isDestroyed) return@launch
+            s.tvExportVaultSummary.text = if (vaultMedia > 0) {
+                "私有空间内 $vaultMedia 个媒体文件 · ${DownloadsAdapter.formatBytes(vaultBytes)}"
+            } else "私有空间暂无作品"
+            s.tvMigrateVaultSummary.text = if (pubMedia > 0) {
+                "公共目录内 $pubMedia 个媒体文件 · ${DownloadsAdapter.formatBytes(pubBytes)}（迁移后相册里将不再可见）"
+            } else "公共目录暂无作品"
+            s.layoutMigrateVault.isEnabled = pubMedia > 0
+            s.layoutExportVault.isEnabled = vaultMedia > 0
+        }
+    }
+
+    /**
+     * 把公共 `Download/ClipDownloader` 里的全部作品迁入私有空间，并重写历史记录路径、撤销相册索引。
+     *
+     * 流程：复制到私有空间 → 尝试删除公共目录原件 → 删不掉的（系统不允许 App 删除非自己创建的共享文件）
+     * 弹系统删除确认框（`MediaStore.createDeleteRequest`）由用户授权 → 仍有残留则如实告知。
+     */
+    private var pendingLeftoverDelete: List<File> = emptyList()
+
+    private fun migratePublicToVault() {
+        val publicRoot = File(prefs.getPublicSavePath())
+        val vaultRoot = prefs.privateVaultDir(this)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("迁移到应用私有空间")
+            .setMessage(
+                "将把公共目录中的全部作品（含评论与配图）移动到应用私有空间，并从系统相册移除。\n\n" +
+                    "迁移后相册、文件管理器、微信选图与 USB 均不可见；卸载 App 或清除数据会一并清空，重要内容请先导出备份。\n\n确定迁移吗？"
+            )
+            .setPositiveButton("迁移") { _, _ ->
+                binding.viewSettings.layoutMigrateVault.isEnabled = false
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        com.clipdownloader.model.StorageVault.migrateAll(publicRoot, vaultRoot)
+                    }
+                    recordStore.remapPaths(res.pathMap)
+                    FileActions.removeFromMediaStore(this@MainActivity, res.deletedPublicFiles)
+                    libraryInputSignature = ""
+                    refreshDownloadsList()
+                    refreshStorageSummary()
+                    if (res.movedFiles == 0) {
+                        Toast.makeText(this@MainActivity, "没有可迁移的文件", Toast.LENGTH_SHORT).show()
+                        return@launch
+                    }
+                    if (res.leftoverSourceFiles.isNotEmpty()) {
+                        // 原件删不掉：交给系统确认框，让用户授权删除
+                        pendingLeftoverDelete = res.leftoverSourceFiles
+                        val sender = FileActions.deleteRequestOf(
+                            this@MainActivity,
+                            res.leftoverSourceFiles.map { it.absolutePath }
+                        )
+                        if (sender != null) {
+                            leftoverDeleteLauncher.launch(androidx.activity.result.IntentSenderRequest.Builder(sender).build())
+                        } else {
+                            onLeftoverDeleteFinished()
+                        }
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已迁移 ${res.movedFiles} 个文件到私有空间" + if (res.failedFiles > 0) "，${res.failedFiles} 个失败" else "",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 系统删除确认框返回（或无法创建）后：核对公共目录是否已清空，如实汇报结果 */
+    private fun onLeftoverDeleteFinished() {
+        val leftover = pendingLeftoverDelete
+        pendingLeftoverDelete = emptyList()
+        scope.launch {
+            val stillThere = withContext(Dispatchers.IO) { leftover.filter { it.exists() } }
+            libraryInputSignature = ""
+            refreshDownloadsList()
+            refreshStorageSummary()
+            when {
+                stillThere.isEmpty() -> Toast.makeText(
+                    this@MainActivity, "迁移完成：原件已从公共目录删除，相册中不再可见", Toast.LENGTH_LONG
+                ).show()
+                // 用户在系统弹窗里取消了，或系统不允许删：必须明说，不能让用户误以为已经隐藏
+                else -> android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("作品已复制到私有空间，但原件未能全部删除")
+                    .setMessage(
+                        "还有 ${stillThere.size} 个文件留在公共 Download 目录，相册和文件管理器里仍然看得到。\n\n" +
+                            "这是系统的限制：App 不能删除不是自己创建的共享文件。\n\n" +
+                            "你可以：\n" +
+                            "1. 在系统弹窗里确认删除（如果刚才取消了，可再点一次「迁移」）；\n" +
+                            "2. 用文件管理器手动删除 Download/ClipDownloader 文件夹——私有空间里的副本不受影响。"
+                    )
+                    .setPositiveButton("知道了", null)
+                    .show()
+            }
+        }
+    }
+
+    /** 把私有空间全部作品复制到公共 Download 目录（卸载前备份） */
+    private fun exportVaultToPublic() {
+        val publicRoot = File(prefs.getPublicSavePath())
+        val vaultRoot = prefs.privateVaultDir(this)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                com.clipdownloader.model.StorageVault.exportAll(vaultRoot, publicRoot)
+            }
+            FileActions.scanPublicMedia(this@MainActivity, res.exportedMediaFiles)
+            refreshStorageSummary()
+            if (res.movedFiles > 0) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "已导出 ${res.movedFiles} 个文件到 ${publicRoot.absolutePath}（相册可见）",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                Toast.makeText(this@MainActivity, "私有空间暂无可导出的作品", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 应用锁开关的联动刷新（密码 / 指纹行可见性） */
+    private fun refreshAppLockUi() {
+        val s = binding.viewSettings
+        val enabled = prefs.isAppLockEnabled()
+        val bioAvailable = com.clipdownloader.util.PrivacyLockManager.canUseBiometric(this)
+        s.layoutChangePin.visibility = if (enabled) View.VISIBLE else View.GONE
+        s.layoutBiometricLock.visibility = if (enabled && bioAvailable) View.VISIBLE else View.GONE
+        s.tvAppLockSummary.text = when {
+            !enabled -> "打开 App 或从后台切回时需要验证，未开启"
+            bioAvailable -> "已开启：打开 App 或从后台切回时需验证密码或指纹"
+            else -> "已开启：打开 App 或从后台切回时需输入应用密码"
+        }
+    }
+
     private fun setupSettings() {
         val s = binding.viewSettings
 
-        // 保存路径
-        s.settingSavePath.tvSettingTitle.text = "保存路径"
-        s.settingSavePath.tvSettingSummary.text = prefs.getSavePath()
+        // 保存路径（私有空间不可见于系统，仅展示模式与统计；公共目录保持原样）
+        refreshStorageSummary()
+        s.settingSavePath.tvSettingTitle.text = "保存位置"
         s.settingSavePath.root.setOnClickListener {
-            Toast.makeText(this, "默认保存到: ${prefs.getSavePath()}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, prefs.getPublicSavePath(), Toast.LENGTH_SHORT).show()
         }
 
         // 仅 WiFi 下载
         s.switchWifiOnly.isChecked = prefs.isWifiOnly()
-        s.switchWifiOnly.setOnCheckedChangeListener { _, checked ->
-            prefs.setWifiOnly(checked)
+
+        // ===== 隐私与安全 =====
+        // 应用私有空间存储（默认开启）
+        s.switchPrivateVault.isChecked = prefs.isPrivateVaultEnabled()
+        s.switchPrivateVault.setOnCheckedChangeListener { _, checked ->
+            if (checked == prefs.isPrivateVaultEnabled()) return@setOnCheckedChangeListener
+            if (!checked) {
+                // 关闭私有空间：回落公共目录，并提示已有作品仍在私有空间
+                android.app.AlertDialog.Builder(this)
+                    .setTitle("改用公共目录存储？")
+                    .setMessage(
+                        "关闭后新下载的作品会保存到公共 Download 目录，相册、文件管理器和微信选图都能看到。\n\n" +
+                            "已保存在私有空间里的作品不受影响，可在作品详情里逐个「导出到相册 / Download」。\n\n确定关闭私有空间吗？"
+                    )
+                    .setPositiveButton("关闭") { _, _ -> prefs.setPrivateVaultEnabled(false) }
+                    .setNegativeButton("取消") { _, _ -> s.switchPrivateVault.isChecked = true }
+                    .show()
+            } else {
+                prefs.setPrivateVaultEnabled(true)
+            }
+            refreshStorageSummary()
+        }
+        s.layoutMigrateVault.setOnClickListener { migratePublicToVault() }
+        s.layoutExportVault.setOnClickListener { exportVaultToPublic() }
+
+        // 应用锁
+        refreshAppLockUi()
+        s.switchAppLock.isChecked = prefs.isAppLockEnabled()
+        s.switchAppLock.setOnCheckedChangeListener { _, checked ->
+            if (checked == prefs.isAppLockEnabled()) return@setOnCheckedChangeListener
+            if (checked) {
+                lockLauncher.launch(LockActivity.intent(this, LockActivity.MODE_SETUP))
+            } else {
+                lockLauncher.launch(LockActivity.intent(this, LockActivity.MODE_VERIFY_DISABLE))
+            }
+        }
+        s.layoutChangePin.setOnClickListener {
+            lockLauncher.launch(LockActivity.intent(this, LockActivity.MODE_CHANGE_VERIFY))
+        }
+        s.switchBiometricLock.isChecked = prefs.isBiometricUnlockEnabled()
+        s.switchBiometricLock.setOnCheckedChangeListener { _, checked ->
+            prefs.setBiometricUnlockEnabled(checked)
+        }
+
+        // 防截屏与后台遮罩
+        s.switchScreenSecure.isChecked = prefs.isScreenSecureEnabled()
+        s.switchScreenSecure.setOnCheckedChangeListener { _, checked ->
+            prefs.setScreenSecureEnabled(checked)
+            com.clipdownloader.util.PrivacyLockManager.applySecureFlag(this)
+        }
+
+        // 通知栏隐藏作品标题
+        s.switchNotificationPrivate.isChecked = prefs.isNotificationPrivate()
+        s.switchNotificationPrivate.setOnCheckedChangeListener { _, checked ->
+            prefs.setNotificationPrivate(checked)
         }
 
         // 打开时自动读剪贴板
@@ -2065,7 +2287,8 @@ class MainActivity : AppCompatActivity() {
         // Android 12+ 要求 App 拥有输入焦点才能 getPrimaryClip()，所以读剪贴板放在获焦回调里。
         // 走合并刷新：弹窗开关、下拉通知栏等焦点变化很频繁，直接全量刷新会闪
         if (::binding.isInitialized && hasFocus) scheduleListRefresh()
-        if (hasFocus && pendingClipboardCheck) {
+        // 应用仍处于锁定态时，绝不读剪贴板（避免未解锁就自动下载暴露内容）
+        if (hasFocus && pendingClipboardCheck && !com.clipdownloader.util.PrivacyLockManager.isLocked(this)) {
             pendingClipboardCheck = false
             autoDownloadFromClipboard()
         }
@@ -2073,7 +2296,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::binding.isInitialized) refreshPermissionStatus()
+        if (::binding.isInitialized) {
+            refreshPermissionStatus()
+            // 从设置改过应用锁 / 防截屏后回到前台，立即按最新偏好重打标记
+            com.clipdownloader.util.PrivacyLockManager.applySecureFlag(this)
+            // 仍处于锁定态时不做剪贴板自动下载等任何内容操作，由 App.ActivityLifecycleCallbacks 统一拉起锁屏
+            if (com.clipdownloader.util.PrivacyLockManager.isLocked(this)) {
+                return
+            }
+        }
         // 刚从作品详情 / 相册 / 分享面板回来：磁盘上的文件可能变了而记录没变，作品库要重新归并
         libraryInputSignature = ""
         refreshDownloadsList()

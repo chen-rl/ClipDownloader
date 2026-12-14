@@ -43,7 +43,7 @@
 
     <application
         android:name=".App"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -92,6 +92,17 @@
             android:exported="false"
             android:parentActivityName=".MainActivity"
             android:windowSoftInputMode="adjustResize" />
+
+        <!-- 应用锁界面：生物识别 / 数字密码解锁与设置 -->
+        <activity
+            android:name=".LockActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
+
+        <!-- 应用内隐私媒体查看器：看图 / 播视频不经外部相册或播放器 -->
+        <activity
+            android:name=".MediaViewerActivity"
+            android:exported="false" />
 
         <!-- 下载完成通知点击 -->
         <activity

@@ -1,8 +1,11 @@
 package com.clipdownloader.util
 
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -45,19 +48,37 @@ object FileActions {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
-    /** 用相册 / 播放器打开文件；文件已被移动或删除时提示，不抛异常 */
+    /**
+     * 打开媒体文件：图片 / 视频 / 音频默认走内置隐私查看器（不留系统相册/外部播放器记录），
+     * 其他文件类型走系统查看器。文件不存在时明确提示。
+     */
     fun open(context: Context, path: String) {
+        val file = File(path)
+        if (!file.exists()) {
+            Toast.makeText(context, "文件已被移动或删除", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ext = file.extension.lowercase()
+        if (ext in com.clipdownloader.model.WorkLayout.IMAGE_EXTS ||
+            ext in com.clipdownloader.model.WorkLayout.VIDEO_EXTS ||
+            ext in com.clipdownloader.model.WorkLayout.AUDIO_EXTS
+        ) {
+            com.clipdownloader.MediaViewerActivity.start(context, file.absolutePath)
+            return
+        }
+        openExternal(context, path)
+    }
+
+    /** 显式用外部相册 / 播放器 / 文件查看器打开（供内置查看器菜单或非媒体文件调用） */
+    fun openExternal(context: Context, path: String) {
         try {
             val file = File(path)
-            // 文件已被移动/删除（或路径失效）时直接提示，不要走 FileProvider 抛异常
-            // 再闷声掉进「打开系统相册」的兜底——用户看到的就是「点了没反应/跳相册」
             if (!file.exists()) {
                 Toast.makeText(context, "文件已被移动或删除", Toast.LENGTH_SHORT).show()
                 return
             }
             val mime = mimeOf(file)
             val intent = viewIntent(context, file, mime)
-            // 视频/图片优先交给厂商相册（系统默认会路由到视频播放器）
             if (mime.startsWith("video/") || mime.startsWith("image/")) {
                 for (pkg in galleryPackages) {
                     try {
@@ -72,7 +93,6 @@ object FileActions {
             }
             context.startActivity(intent)
         } catch (e: Exception) {
-            // 没有查看器时退回打开系统相册
             try {
                 val pm = context.packageManager
                 val gallery = pm.getLaunchIntentForPackage("com.coloros.gallery3d")
@@ -83,6 +103,68 @@ object FileActions {
                 Toast.makeText(context, "无法打开文件，请在文件管理器中查看", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    /** 导出到公共目录后，通知媒体库扫描，让相册立刻看得到 */
+    fun scanPublicMedia(context: Context, files: List<File>) {
+        if (files.isEmpty()) return
+        try {
+            val paths = files.map { it.absolutePath }.toTypedArray()
+            val mimes = files.map { mimeOf(it) }.toTypedArray()
+            android.media.MediaScannerConnection.scanFile(context.applicationContext, paths, mimes, null)
+        } catch (e: Exception) {
+            LogFile.w("FileActions", "导出后刷新相册失败: ${e.message}")
+        }
+    }
+
+    /** 公共文件迁移到私有空间并删除原件后，通知媒体库撤销相册里的旧缩略图条目 */
+    fun removeFromMediaStore(context: Context, deletedFiles: List<File>) {
+        if (deletedFiles.isEmpty()) return
+        try {
+            val paths = deletedFiles.map { it.absolutePath }.toTypedArray()
+            android.media.MediaScannerConnection.scanFile(context.applicationContext, paths, null, null)
+        } catch (e: Exception) {
+            LogFile.w("FileActions", "清理相册索引失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 系统删除确认框所需的 IntentSender（Android 11+，不需要额外权限）：
+     * 用于删除「不是本 App 创建、无权直接删」的共享存储文件，由用户在系统弹窗里授权。
+     * 这些文件在媒体库里一条都查不到时返回 null（调用方应如实告知用户手动处理）。
+     */
+    fun deleteRequestOf(context: Context, paths: List<String>): android.content.IntentSender? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || paths.isEmpty()) return null
+        val resolver = context.contentResolver
+        // createDeleteRequest 只接受图片 / 视频 / 音频三类媒体 URI；混入 json/txt 等非媒体 URI 会整批抛异常
+        val uris = paths.mapNotNull { path ->
+            val ext = File(path).extension.lowercase()
+            val collection = when {
+                ext in com.clipdownloader.model.WorkLayout.IMAGE_EXTS ->
+                    MediaStore.Images.Media.getContentUri("external_primary")
+                ext in com.clipdownloader.model.WorkLayout.VIDEO_EXTS ->
+                    MediaStore.Video.Media.getContentUri("external_primary")
+                ext in com.clipdownloader.model.WorkLayout.AUDIO_EXTS ->
+                    MediaStore.Audio.Media.getContentUri("external_primary")
+                else -> return@mapNotNull null
+            }
+            runCatching {
+                resolver.query(
+                    collection, arrayOf(MediaStore.MediaColumns._ID),
+                    "${MediaStore.MediaColumns.DATA}=?", arrayOf(path), null
+                )?.use { c -> if (c.moveToFirst()) ContentUris.withAppendedId(collection, c.getLong(0)) else null }
+            }.getOrNull()
+        }
+        if (uris.isEmpty()) {
+            LogFile.w("FileActions", "系统删除确认框：这些文件在媒体库里查不到（${paths.size} 个）")
+            return null
+        }
+        if (uris.size < paths.size) {
+            LogFile.w("FileActions", "系统删除确认框：${paths.size} 个里匹配到 ${uris.size} 个媒体项（非媒体文件无法经此弹窗删除）")
+        }
+        return runCatching { MediaStore.createDeleteRequest(resolver, uris).intentSender }
+            .onFailure { LogFile.w("FileActions", "系统删除确认框创建失败: ${it.message}") }
+            .getOrNull()
     }
 
     /** 用系统分享面板分享一个已下载的文件 */

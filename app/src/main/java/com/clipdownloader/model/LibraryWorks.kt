@@ -80,7 +80,14 @@ object LibraryWorks {
      * @param root 保存目录。除了记录里的条目，再扫一遍磁盘（根 / 平台 / 博主 / 作品目录 / 文件），
      * 把记录没登记的文件也归进来：视频封面、实况静态原图，以及记录已丢失的作品
      */
-    fun build(records: List<DownloadRecord>, root: File): List<Work> {
+    fun build(records: List<DownloadRecord>, root: File): List<Work> =
+        build(records, listOf(root))
+
+    /**
+     * 把下载记录归并成作品列表，并扫描 [roots] 全部保存根目录（如私有空间 + 尚未迁移的公共目录）。
+     * 过滤掉记录里已经不存在于磁盘上的残留路径，保证以磁盘为准。
+     */
+    fun build(records: List<DownloadRecord>, roots: List<File>): List<Work> {
         val drafts = LinkedHashMap<String, Draft>()
         records.forEach { record ->
             val paths = record.filePaths
@@ -89,6 +96,7 @@ object LibraryWorks {
             val mediaIds = record.itemMediaIds
             paths.forEachIndexed { i, path ->
                 if (path.isBlank()) return@forEachIndexed
+                if (!File(path).exists()) return@forEachIndexed
                 val name = File(path).name
                 val token = WorkLayout.tokenOf(name) ?: return@forEachIndexed
                 // 旧版把图集逐条送云端重解析，同一个作品的文件带着两套不同的作品标识
@@ -119,7 +127,7 @@ object LibraryWorks {
                 if (d.dir.isBlank()) d.dir = File(path).parent.orEmpty()
             }
         }
-        scanRoot(root, drafts)
+        roots.distinctBy { it.absolutePath }.forEach { scanRoot(it, drafts) }
         return drafts.values.map { d ->
             val items = d.paths.map { (path, meta) ->
                 val tail = WorkLayout.tailOf(File(path).name)

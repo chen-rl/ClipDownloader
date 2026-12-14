@@ -65,7 +65,9 @@ class WorkDetailActivity : AppCompatActivity() {
     private val downloadManager by lazy { DownloadManager.get(this) }
     private val commentQueue by lazy { CommentArchiveQueue.get(this) }
     private val prefs by lazy { PreferencesManager(this) }
-    private val saveRoot by lazy { File(prefs.getSavePath()) }
+    private val vaultRoot by lazy { prefs.privateVaultDir(this) }
+    private val publicRoot by lazy { File(prefs.getPublicSavePath()) }
+    private fun allRoots(): List<File> = listOf(vaultRoot, publicRoot).distinctBy { it.absolutePath }
 
     private val filesAdapter = WorkFilesAdapter(
         onOpen = { FileActions.open(this, it.path) },
@@ -158,6 +160,9 @@ class WorkDetailActivity : AppCompatActivity() {
         binding.btnOpenFolder.setOnClickListener {
             work?.let { FileActions.openFolder(this, it.dir) }
         }
+        binding.btnExportWork.setOnClickListener {
+            exportCurrentWork()
+        }
 
         // 双 Tab 切换：文件 / 评论；切到评论时若开启自动保存且本地尚无档案，自动低频补拉一次
         binding.tabWorkDetail.addOnButtonCheckedListener { _, checkedId, isChecked ->
@@ -211,7 +216,7 @@ class WorkDetailActivity : AppCompatActivity() {
         val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
         lifecycleScope.launch {
             val pair = withContext(Dispatchers.IO) {
-                val current = LibraryWorks.build(recordStore.getRecords(), saveRoot)
+                val current = LibraryWorks.build(recordStore.getRecords(), allRoots())
                     .firstOrNull { it.token == token }
                 val archive = current?.dir?.takeIf { it.isNotBlank() }?.let { WorkComments.load(File(it)) }
                 current to archive
@@ -245,7 +250,12 @@ class WorkDetailActivity : AppCompatActivity() {
             "${w.files.size} 个文件",
             if (savedComments > 0) "$savedComments 条评论" else ""
         ).filter { it.isNotBlank() }.joinToString(" · ")
-        binding.tvDetailDir.text = w.dir
+        val inVault = com.clipdownloader.model.StorageVault.isInside(w.dir, vaultRoot)
+        binding.tvDetailDir.text = if (inVault) {
+            "应用私有空间（系统相册与文件管理器不可见）"
+        } else w.dir
+        binding.btnOpenFolder.visibility = if (inVault) View.GONE else View.VISIBLE
+        binding.btnExportWork.visibility = if (inVault) View.VISIBLE else View.GONE
         binding.btnTabFiles.text = "文件（${w.files.size}）"
         binding.btnTabComments.text = if (savedComments > 0) "评论（$savedComments）" else "评论"
         filesAdapter.submit(w.files, w.platform)
@@ -394,6 +404,32 @@ class WorkDetailActivity : AppCompatActivity() {
         renderComments()
     }
 
+    /** 把私有空间里的当前作品（含评论与配图）复制导出到公共 Download 目录并刷新相册 */
+    private fun exportCurrentWork() {
+        val w = work ?: return
+        val dir = File(w.dir)
+        binding.btnExportWork.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    com.clipdownloader.model.StorageVault.exportWorkDir(dir, vaultRoot, publicRoot)
+                }
+                if (res.movedFiles > 0) {
+                    FileActions.scanPublicMedia(this@WorkDetailActivity, res.exportedMediaFiles)
+                    Toast.makeText(
+                        this@WorkDetailActivity,
+                        "已导出 ${res.movedFiles} 个文件到 Download/ClipDownloader（相册已刷新）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this@WorkDetailActivity, "导出失败，未找到可导出的文件", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                if (!isFinishing && !isDestroyed) binding.btnExportWork.isEnabled = true
+            }
+        }
+    }
+
     private fun shareComments() {
         val w = work ?: return
         val archive = commentsArchive ?: return
@@ -460,22 +496,8 @@ class WorkDetailActivity : AppCompatActivity() {
         }
     }
 
-    private fun deleteRequestOf(paths: List<String>): android.content.IntentSender? {
-        val resolver = contentResolver
-        val collection = MediaStore.Files.getContentUri("external_primary")
-        val uris = paths.mapNotNull { path ->
-            runCatching {
-                resolver.query(
-                    collection, arrayOf(MediaStore.MediaColumns._ID),
-                    "${MediaStore.MediaColumns.DATA}=?", arrayOf(path), null
-                )?.use { c -> if (c.moveToFirst()) ContentUris.withAppendedId(collection, c.getLong(0)) else null }
-            }.getOrNull()
-        }
-        if (uris.isEmpty()) return null
-        return runCatching { MediaStore.createDeleteRequest(resolver, uris).intentSender }
-            .onFailure { com.clipdownloader.util.LogFile.w("WorkDetail", "系统删除确认框创建失败: ${it.message}") }
-            .getOrNull()
-    }
+    private fun deleteRequestOf(paths: List<String>): android.content.IntentSender? =
+        FileActions.deleteRequestOf(this, paths)
 
     private fun dropFromRecords(paths: Set<String>) {
         if (paths.isEmpty()) return
@@ -489,11 +511,22 @@ class WorkDetailActivity : AppCompatActivity() {
     private fun showFileMenu(item: LibraryWorks.Item) {
         android.app.AlertDialog.Builder(this)
             .setTitle(item.label)
-            .setItems(arrayOf("打开", "分享", "删除这个文件")) { _, which ->
+            .setItems(arrayOf("打开", "导出到相册 / Download", "分享", "删除这个文件")) { _, which ->
                 when (which) {
                     0 -> FileActions.open(this, item.path)
-                    1 -> FileActions.share(this, item.path)
-                    2 -> confirm(
+                    1 -> lifecycleScope.launch {
+                        val out = withContext(Dispatchers.IO) {
+                            com.clipdownloader.model.StorageVault.exportSingleFile(File(item.path), vaultRoot, publicRoot)
+                        }
+                        if (out != null) {
+                            FileActions.scanPublicMedia(this@WorkDetailActivity, listOf(out))
+                            Toast.makeText(this@WorkDetailActivity, "已导出到 ${out.name}", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this@WorkDetailActivity, "导出失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    2 -> FileActions.share(this, item.path)
+                    3 -> confirm(
                         "删除文件",
                         "删除「${item.name}」？对应的下载记录一并移除，删除后无法恢复。"
                     ) {

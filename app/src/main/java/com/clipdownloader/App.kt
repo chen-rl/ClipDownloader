@@ -17,15 +17,20 @@ class App : Application() {
         applyTheme(PreferencesManager(this).getThemeMode())
         createNotificationChannels()
         LogFile.init(this)
+        com.clipdownloader.util.PrivacyLockManager.init(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
+                com.clipdownloader.util.PrivacyLockManager.applySecureFlag(activity)
+            }
             override fun onActivityResumed(activity: Activity) {
                 activeActivityRef = WeakReference(activity)
+                com.clipdownloader.util.PrivacyLockManager.applySecureFlag(activity)
+                com.clipdownloader.util.PrivacyLockManager.enforceLockIfNeeded(activity)
             }
             override fun onActivityStarted(activity: Activity) {
                 activeActivityRef = WeakReference(activity)
             }
             override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
             override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) {
