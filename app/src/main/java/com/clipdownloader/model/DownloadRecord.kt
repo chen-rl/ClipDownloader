@@ -79,6 +79,10 @@ class DownloadBatchState(
     val itemTitles = java.util.concurrent.CopyOnWriteArrayList<String>()
     val itemAuthors = java.util.concurrent.CopyOnWriteArrayList<String>()
     val itemMediaIds = java.util.concurrent.CopyOnWriteArrayList<String>()
+    /** 每个条目所属作品的归并键（与缩略图一一对应；把条目聚合回作品用） */
+    val itemWorkKeys = java.util.concurrent.CopyOnWriteArrayList<String>()
+    /** 每个条目在作品内的序号（图集第几张；单个视频为 0） */
+    val itemPartNos = java.util.concurrent.CopyOnWriteArrayList<Int>()
 
     /** 本批各条目的作品标识（写在文件名与目录名末尾），保存记录时清理同作品旧记录条目用 */
     val workMarkers = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -201,6 +205,14 @@ data class DownloadRecord(
     val itemAuthors: List<String> = emptyList(),
     /** 每个条目的平台作品 ID（aweme_id / bvid 等；主页批量记录的 mediaId 是博主 ID，逐条目 ID 存在这里供评论补拉） */
     val itemMediaIds: List<String> = emptyList(),
+    /**
+     * 每个条目所属作品的归并键（与缩略图一一对应）：优先平台作品 ID，没有则用作品标识。
+     * 一个作品会拆成多个条目（图集每张图、实况的图与视频），靠它把条目聚合回「作品」——
+     * 失败的条目没有文件落盘，只有这个字段能把它归到对应作品。旧记录没有此字段。
+     */
+    val itemWorkKeys: List<String> = emptyList(),
+    /** 每个条目的作品发布时间之外的排序用：条目在作品内的序号（图集第几张），旧记录为空 */
+    val itemPartNos: List<Int> = emptyList(),
 ) {
     /**
      * 去掉指向 [paths] 里文件的条目（文件被覆盖、删除后同步记录用）。
@@ -231,6 +243,8 @@ data class DownloadRecord(
             itemTitles = pick(itemTitles),
             itemAuthors = pick(itemAuthors),
             itemMediaIds = pick(itemMediaIds),
+            itemWorkKeys = pick(itemWorkKeys),
+            itemPartNos = pick(itemPartNos),
             kinds = pick(kinds),
             durations = pick(durations),
             sizes = pick(sizes),

@@ -139,7 +139,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
                     android:layout_marginEnd="6dp"
-                    android:maxWidth="220dp"
+                    android:maxWidth="300dp"
                     android:maxLines="1"
                     android:ellipsize="end"
                     android:text=""
@@ -232,6 +232,21 @@
             </LinearLayout>
 
         </LinearLayout>
+
+        <!-- 一批里含多个作品（主页批量 / 多链接）或出现失败时显示：点开看每个作品的成功 / 失败 -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_detail"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minWidth="0dp"
+            android:paddingHorizontal="6dp"
+            android:text="明细"
+            android:textColor="?attr/colorPrimary"
+            android:textSize="12sp"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:visibility="gone" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_redownload"
@@ -403,6 +418,20 @@
                 android:text=""
                 android:textSize="11sp"
                 android:textColor="?attr/colorOnSurfaceVariant"
+                android:visibility="gone" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_detail_m"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:text="明细"
+                android:textColor="?attr/colorPrimary"
+                android:textSize="12sp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
                 android:visibility="gone" />
 
             <com.google.android.material.button.MaterialButton

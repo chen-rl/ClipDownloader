@@ -436,6 +436,8 @@ private const val LINE_BREAK = "\n"
             batch.itemTitles.add(media.title)
             batch.itemAuthors.add(media.author)
             batch.itemMediaIds.add(media.mediaId)
+            batch.itemWorkKeys.add(media.mediaId.ifBlank { workMarkerOf(media) })
+            batch.itemPartNos.add(media.partNo)
             batch.itemSizes.add(0L)
             batch.itemSkipped.add(false)
             // 路径列表始终按解析条目占位，不能只在完成后 append；否则前面失败时，
@@ -622,6 +624,8 @@ private const val LINE_BREAK = "\n"
                 itemTitles = batch.itemTitles.toList(),
                 itemAuthors = batch.itemAuthors.toList(),
                 itemMediaIds = batch.itemMediaIds.toList(),
+                itemWorkKeys = batch.itemWorkKeys.toList(),
+                itemPartNos = batch.itemPartNos.toList(),
                 sizes = batch.itemSizes.toList(),
                 filePaths = batch.itemPaths.toList(),
                 itemSkipped = batch.itemSkipped.toList(),
