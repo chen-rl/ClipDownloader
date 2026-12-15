@@ -27,6 +27,7 @@ import com.clipdownloader.download.PlatformParser
 import com.clipdownloader.model.CommentGuard
 import com.clipdownloader.model.DownloadBatchState
 import com.clipdownloader.model.DownloadRecord
+import com.clipdownloader.model.LibraryGroups
 import com.clipdownloader.model.LibraryWorks
 import com.clipdownloader.model.Platform
 import com.clipdownloader.model.SavedProfile
@@ -58,6 +59,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var profileAdapter: DownloadsAdapter
     private lateinit var savedProfilesAdapter: SavedProfilesAdapter
     private lateinit var libraryAdapter: LibraryAdapter
+    private lateinit var libraryAuthorAdapter: LibraryAuthorAdapter
+    /** 作品库当前的全量作品（刷新时更新），视图切换与搜索只在内存里过滤，不重新扫磁盘 */
+    private var libraryAllWorks: List<LibraryWorks.Work> = emptyList()
+    /** 作品库视图：true = 按博主（默认），false = 全部作品平铺 */
+    private var libraryByAuthor: Boolean = true
+    private var libraryQuery: String = ""
+    /** 非 null 时只看这一位博主（从按博主视图点进来） */
+    private var libraryAuthorFilter: LibraryGroups.Author? = null
 
     /** 作品库上次归并时的输入签名：记录与批次都没变就不重新扫磁盘 */
     private var libraryInputSignature = ""
@@ -256,7 +265,7 @@ class MainActivity : AppCompatActivity() {
                     refreshDownloadsList()
                 }
                 R.id.nav_library -> {
-                    showTab(binding.viewLibrary.root, "作品库", "已下载的作品，一个作品一张卡片")
+                    showTab(binding.viewLibrary.root, "作品库", "按博主浏览已下载的作品，可搜索")
                     refreshLibrary(force = true)
                 }
                 R.id.nav_settings -> showTab(binding.viewSettings.root, "设置", "基础配置与平台管理")
@@ -1517,12 +1526,104 @@ class MainActivity : AppCompatActivity() {
 
     /** 「作品库」栏目：已下载的作品按封面卡片墙排列，点开进作品详情 */
     private fun setupLibrary() {
-        libraryAdapter = LibraryAdapter(onOpen = { WorkDetailActivity.start(this, it.token) })
+        val openWork: (LibraryWorks.Work) -> Unit = { WorkDetailActivity.start(this, it.token) }
+        libraryAdapter = LibraryAdapter(onOpen = openWork)
+        libraryAuthorAdapter = LibraryAuthorAdapter(
+            onOpenWork = openWork,
+            onOpenAuthor = { a ->
+                libraryAuthorFilter = a
+                renderLibrary()
+            }
+        )
         binding.viewLibrary.recyclerLibrary.layoutManager =
             androidx.recyclerview.widget.GridLayoutManager(this, 2)
         binding.viewLibrary.recyclerLibrary.adapter = libraryAdapter
         (binding.viewLibrary.recyclerLibrary.itemAnimator as? androidx.recyclerview.widget.DefaultItemAnimator)
             ?.supportsChangeAnimations = false
+        // 按博主视图是另一个 RecyclerView（一行一位博主，内部横向滑封面），与卡片墙叠放、按视图切换显隐
+        binding.viewLibrary.recyclerLibraryAuthor.layoutManager = androidx.recyclerview.widget.LinearLayoutManager(this)
+        binding.viewLibrary.recyclerLibraryAuthor.adapter = libraryAuthorAdapter
+        (binding.viewLibrary.recyclerLibraryAuthor.itemAnimator as? androidx.recyclerview.widget.DefaultItemAnimator)
+            ?.supportsChangeAnimations = false
+
+        val l = binding.viewLibrary
+        l.toggleLibraryView.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            libraryByAuthor = checkedId == R.id.btn_library_by_author
+            // 切视图时退出「只看某位博主」，回到完整列表
+            libraryAuthorFilter = null
+            renderLibrary()
+        }
+        l.editLibrarySearch.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                val q = s?.toString().orEmpty()
+                if (q == libraryQuery) return
+                libraryQuery = q
+                // 输入搜索时退出「只看某位博主」，让搜索范围回到全部
+                if (libraryAuthorFilter != null && q.isNotBlank()) libraryAuthorFilter = null
+                renderLibrary()
+            }
+        })
+        l.btnLibraryBack.setOnClickListener {
+            libraryAuthorFilter = null
+            renderLibrary()
+        }
+    }
+
+    /**
+     * 按当前视图 / 搜索词 / 博主过滤渲染作品库。数据来自 [libraryAllWorks]（刷新时填好），这里不扫磁盘。
+     * - 按博主：`LibraryGroups.group` 归并成博主行；搜索词同时匹配博主名和作品文案
+     * - 全部：沿用两列卡片墙
+     * - 只看某位博主：卡片墙 + 顶部「‹ 全部博主」
+     */
+    private fun renderLibrary() {
+        if (!::libraryAdapter.isInitialized) return
+        val l = binding.viewLibrary
+        val author = libraryAuthorFilter
+        if (author != null) {
+            // 某位博主的全部作品：用卡片墙，顶部给返回入口
+            val works = if (libraryQuery.isBlank()) author.works else {
+                com.clipdownloader.model.LibraryGroups.group(author.works, libraryQuery).authors.firstOrNull()?.works.orEmpty()
+            }
+            l.layoutLibraryAuthorHeader.visibility = View.VISIBLE
+            l.tvLibraryAuthorTitle.text = "${author.displayName} 的 ${works.size} 个作品"
+            l.recyclerLibrary.visibility = if (works.isEmpty()) View.GONE else View.VISIBLE
+            l.recyclerLibraryAuthor.visibility = View.GONE
+            // 只在作品库真的为空时显示空态；搜索无结果由汇总行的「没有匹配…」说明
+            l.layoutLibraryEmpty.visibility = if (libraryAllWorks.isEmpty()) View.VISIBLE else View.GONE
+            libraryAdapter.submit(works)
+            l.tvLibrarySummary.text = "${author.platform.displayName} · ${author.works.size} 个作品"
+            return
+        }
+        l.layoutLibraryAuthorHeader.visibility = View.GONE
+        if (libraryByAuthor) {
+            val result = com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery)
+            l.recyclerLibrary.visibility = View.GONE
+            l.recyclerLibraryAuthor.visibility = if (result.isEmpty) View.GONE else View.VISIBLE
+            l.layoutLibraryEmpty.visibility = if (libraryAllWorks.isEmpty()) View.VISIBLE else View.GONE
+            libraryAuthorAdapter.submit(result.authors)
+            l.tvLibrarySummary.text = when {
+                result.isEmpty && libraryQuery.isNotBlank() -> "没有匹配「${libraryQuery.take(20)}」的博主或作品"
+                else -> "${result.authors.size} 位博主 · ${result.workCount} 个作品"
+            }
+        } else {
+            val works = if (libraryQuery.isBlank()) libraryAllWorks else {
+                com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery)
+                    .authors.flatMap { it.works }
+                    .sortedByDescending { it.publishTimeMs }
+            }
+            l.recyclerLibrary.visibility = if (works.isEmpty()) View.GONE else View.VISIBLE
+            l.recyclerLibraryAuthor.visibility = View.GONE
+            // 只在作品库真的为空时显示空态；搜索无结果由汇总行的「没有匹配…」说明
+            l.layoutLibraryEmpty.visibility = if (libraryAllWorks.isEmpty()) View.VISIBLE else View.GONE
+            libraryAdapter.submit(works)
+            l.tvLibrarySummary.text = when {
+                works.isEmpty() && libraryQuery.isNotBlank() -> "没有匹配「${libraryQuery.take(20)}」的作品"
+                else -> "共 ${works.size} 个作品 · ${works.sumOf { it.files.size }} 个文件"
+            }
+        }
     }
 
     /**
@@ -1545,14 +1646,12 @@ class MainActivity : AppCompatActivity() {
                     listOf(prefs.privateVaultDir(this@MainActivity), File(prefs.getPublicSavePath()))
                 )
             }
-            libraryAdapter.submit(works)
-            val has = works.isNotEmpty()
-            val l = binding.viewLibrary
-            l.recyclerLibrary.visibility = if (has) View.VISIBLE else View.GONE
-            l.layoutLibraryEmpty.visibility = if (has) View.GONE else View.VISIBLE
-            l.tvLibrarySummary.text = if (has) {
-                "共 ${works.size} 个作品 · ${works.sumOf { it.files.size }} 个文件"
-            } else "作品库还是空的"
+            // 这位博主的作品列表要跟着磁盘刷新（评论数、新下载的作品），不能停留在点进来那一刻的快照
+            libraryAllWorks = works
+            libraryAuthorFilter?.let { old ->
+                com.clipdownloader.model.LibraryGroups.group(works).authors.firstOrNull { it.key == old.key }
+            }?.let { libraryAuthorFilter = it }
+            renderLibrary()
         }
     }
 
