@@ -20,9 +20,11 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.clipdownloader.databinding.ActivityMainBinding
 import com.clipdownloader.databinding.ItemPlatformChannelBinding
+import com.clipdownloader.download.CommentArchiveQueue
 import com.clipdownloader.download.DownloadManager
 import com.clipdownloader.download.DouyinWebCookieSeeder
 import com.clipdownloader.download.PlatformParser
+import com.clipdownloader.model.CommentGuard
 import com.clipdownloader.model.DownloadBatchState
 import com.clipdownloader.model.DownloadRecord
 import com.clipdownloader.model.LibraryWorks
@@ -108,6 +110,28 @@ class MainActivity : AppCompatActivity() {
     private var profileSuccessWorks: Int = 0
     private var profileSkippedWorks: Int = 0
     private var profileFetchComplete: Boolean = false
+    /**
+     * 一次解析里按博主分组的待下载结果（一次粘贴多个主页链接时会有多组）。
+     * 下载时**按博主分别入队**：每个博主仍是独立批次，子目录、已保存博主、评论批量闸门的行为
+     * 与逐个粘贴完全一致。单链接时也只有一组。
+     */
+    private var profileGroups: List<ProfileDownloadGroup> = emptyList()
+    /** 解析过程中被跳过的非主页链接 / 失败的博主，解析完成后明确列出来，不静默丢弃 */
+    private var profileParseIssues: List<String> = emptyList()
+
+    /** 一个博主解析完成后待下载的作品与元信息 */
+    private data class ProfileDownloadGroup(
+        val platform: Platform,
+        val profileId: String,
+        val canonicalUrl: String,
+        val author: String,
+        val avatar: String,
+        val works: List<com.clipdownloader.model.ParsedMedia>,
+        val successWorks: Int,
+        val totalWorks: Int,
+        val fetchComplete: Boolean,
+        val guestLimited: Boolean = false
+    )
     @Volatile private var profileParsing = false
     private var activeRefreshProfileKey: String? = null
     private var batchRefreshJob: kotlinx.coroutines.Job? = null
@@ -634,42 +658,53 @@ class MainActivity : AppCompatActivity() {
             parseAndShowProfile(text)
         }
 
-        // 下载：按当前所选画质下载全部解析成功的作品，并把该博主记入「已下载的博主」方便后续一键拉新
+        // 下载：按当前所选画质下载全部解析成功的作品。多个博主时**按博主分别入队**，
+        // 每个博主仍是独立批次（子目录、已保存博主、评论批量闸门的行为与逐个粘贴一致），
+        // 批次与批次之间留随机间隔，避免同时起多个下载
         binding.viewProfile.btnProfileDownload.setOnClickListener {
-            val platform = profilePlatform
-            if (profileWorks.isEmpty() || platform == null) {
+            val groups = profileGroups
+            if (groups.isEmpty()) {
                 Toast.makeText(this, "请先点「解析」获取主页作品", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            val works = profileWorks.map { MediaPickAdapter.applyQuality(it, profileSelectedLabel) }
-            val resolvedId = profileId
-            val canonicalUrl = SavedProfiles.canonicalUrl(platform, resolvedId).ifBlank { profileText }
-            val savedKey = SavedProfiles.keyOf(platform, resolvedId, canonicalUrl)
-            val newCount = profileSuccessWorks
-            val canMarkComplete = profileFetchComplete
-            savedProfileStore.upsert(
-                SavedProfile(
-                    platform = platform,
-                    profileId = resolvedId,
-                    profileUrl = canonicalUrl,
-                    author = profileAuthor,
-                    avatarUrl = profileAvatar,
-                    lastCheckedAt = System.currentTimeMillis(),
-                    lastTotalWorks = profileTotalWorks,
-                    completeFetch = false,
-                    lastStatus = "下载中（新增 $newCount 个）"
-                )
-            )
-            Toast.makeText(this, "开始下载 ${profileAuthor} 的 ${newCount} 个作品", Toast.LENGTH_SHORT).show()
-            downloadManager.enqueueProfileWorks(
-                works, platform, canonicalUrl, profileAuthor, profileAvatar, profileId = resolvedId
-            ) { allOk ->
-                if (allOk && canMarkComplete) {
-                    savedProfileStore.markCompleteFetch(savedKey, "最近新增 $newCount 个")
-                } else if (allOk) {
-                    savedProfileStore.updateStatus(savedKey, "最近新增 $newCount 个")
-                } else {
-                    savedProfileStore.resetCompleteFetch(savedKey, "上次下载未全部成功")
+            val selected = profileSelectedLabel
+            val totalWorks = groups.sumOf { it.works.size }
+            val who = if (groups.size == 1) groups[0].author else "${groups.size} 位博主"
+            Toast.makeText(this, "开始下载 $who 的 $totalWorks 个作品", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                for ((idx, g) in groups.withIndex()) {
+                    val works = g.works.map { MediaPickAdapter.applyQuality(it, selected) }
+                    val newCount = g.successWorks
+                    val canMarkComplete = g.fetchComplete
+                    val savedKey = SavedProfiles.keyOf(g.platform, g.profileId, g.canonicalUrl)
+                    savedProfileStore.upsert(
+                        SavedProfile(
+                            platform = g.platform,
+                            profileId = g.profileId,
+                            profileUrl = g.canonicalUrl,
+                            author = g.author,
+                            avatarUrl = g.avatar,
+                            lastCheckedAt = System.currentTimeMillis(),
+                            lastTotalWorks = g.totalWorks,
+                            completeFetch = false,
+                            lastStatus = "下载中（新增 ${g.works.size} 个）"
+                        )
+                    )
+                    downloadManager.enqueueProfileWorks(
+                        works, g.platform, g.canonicalUrl, g.author, g.avatar, profileId = g.profileId
+                    ) { allOk ->
+                        if (allOk && canMarkComplete) {
+                            savedProfileStore.markCompleteFetch(savedKey, "最近新增 $newCount 个")
+                        } else if (allOk) {
+                            savedProfileStore.updateStatus(savedKey, "最近新增 $newCount 个")
+                        } else {
+                            savedProfileStore.resetCompleteFetch(savedKey, "上次下载未全部成功")
+                        }
+                    }
+                    // 博主与博主之间留随机间隔：不把多个主页的下载叠在一起
+                    if (idx < groups.lastIndex) {
+                        kotlinx.coroutines.delay(CommentGuard.jitterMs(2500L, 4500L))
+                    }
                 }
             }
             refreshDownloadsList()
@@ -739,6 +774,10 @@ class MainActivity : AppCompatActivity() {
      * 「主页下载」栏解析主页链接：支持 B站 / 抖音 / 快手（含 b23.tv、v.douyin.com、
      * v.kuaishou.com 等短链，自动展开）。拉作品列表（跳过已下载的），补齐直链与体积，
      * 完成后显示「共N/成功M/总大小」与画质滑块。
+     *
+     * 支持一次粘贴**多个**主页链接（换行 / 空格 / 逗号分隔的整段分享文案都能拆开）。
+     * 为避免风控：链接展开、主页列表拉取、逐作解析全部**串行**，相邻请求之间留随机间隔，
+     * 总请求数与逐个粘贴完全相同；某个博主失败或某个链接不是主页，不影响其余的，最后统一列出。
      */
     private fun parseAndShowProfile(text: String) {
         if (profileParsing || batchRefreshJob?.isActive == true) {
@@ -749,17 +788,54 @@ class MainActivity : AppCompatActivity() {
             val h = binding.viewProfile
             h.tvProfileStatus.visibility = View.VISIBLE
             h.tvProfileStatus.text = "正在识别主页链接…"
-            val profile = withContext(Dispatchers.IO) { resolveProfileLink(text) }
-            if (profile == null) {
+
+            // 1) 拆出全部链接；短链逐个串行展开（每个之间随机停顿），不做并发
+            val urls = PlatformParser.extractUrls(text)
+            if (urls.isEmpty()) {
+                h.tvProfileStatus.text = "未识别到链接"
                 Toast.makeText(this@MainActivity, "未识别到博主主页链接（支持 B站 / 抖音 / 快手的主页地址或分享短链）", Toast.LENGTH_LONG).show()
                 return@launch
             }
-            val platform = profile.first
-            val resolvedId = profile.second
-            val canonicalUrl = SavedProfiles.canonicalUrl(platform, resolvedId).ifBlank { text }
-
             profileParsing = true
             syncProfileRefreshUi()
+            val issues = mutableListOf<String>()
+            // key = 平台:主页ID；value = (平台, 主页ID, 规范主页地址)
+            val resolved = LinkedHashMap<String, Triple<Platform, String, String>>()
+            for ((idx, url) in urls.withIndex()) {
+                h.tvProfileStatus.text =
+                    if (urls.size > 1) "正在识别主页链接 ${idx + 1}/${urls.size}…（共 ${urls.size} 个）"
+                    else "正在识别主页链接…"
+                val profile = withContext(Dispatchers.IO) { resolveProfileLink(url) }
+                if (profile == null) {
+                    // 不是主页（单作品链接、已失效短链或别的网站）：记下来，最后统一提示
+                    issues.add("第 ${idx + 1} 个不是主页链接或已失效，已跳过：${shortenUrl(url)}")
+                } else {
+                    val key = SavedProfiles.keyOf(profile.first, profile.second, "")
+                    if (resolved.containsKey(key)) {
+                        // 同一个博主贴了两遍只解析一次
+                        issues.add("第 ${idx + 1} 个与前面的链接是同一个博主，已合并")
+                    } else {
+                        val canonical = SavedProfiles.canonicalUrl(profile.first, profile.second)
+                        resolved[key] = Triple(profile.first, profile.second, canonical.ifBlank { url })
+                    }
+                }
+                // 短链展开之间留随机间隔（最后一个之后不用等）
+                if (idx < urls.lastIndex && PlatformParser.isShortLink(url)) {
+                    kotlinx.coroutines.delay(CommentGuard.jitterMs(800L, 1600L))
+                }
+            }
+            if (resolved.isEmpty()) {
+                profileParsing = false
+                syncProfileRefreshUi()
+                h.tvProfileStatus.text = issues.joinToString("\n").ifBlank { "未识别到博主主页链接" }
+                Toast.makeText(
+                    this@MainActivity,
+                    "粘贴的 ${urls.size} 个链接里没有可用的主页链接（支持 B站 / 抖音 / 快手的主页地址或分享短链）",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+
             // 状态行：解析计数 + 最近几条通道明细
             val statusLines = ArrayDeque<String>()
             fun renderStatus(counter: String?) {
@@ -774,122 +850,170 @@ class MainActivity : AppCompatActivity() {
                 renderStatus(null)
             }
             downloadManager.addParseProgressListener(listener)
-            try {
-                renderStatus("正在获取 ${platform.displayName} 主页作品列表…")
-                val fetched = fetchProfileListing(platform, resolvedId, isWorkKnown = null) { msg ->
-                    renderStatus(msg)
-                }
-                if (fetched.listing == null) {
-                    val hint = fetched.error.ifBlank { "接口风控，请稍后重试或更换网络" }
-                    h.tvProfileStatus.text = "获取${platform.displayName}主页列表失败（$hint）"
-                    Toast.makeText(
-                        this@MainActivity,
-                        "获取${platform.displayName}主页列表失败（$hint）",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
-                val listing = fetched.listing
 
-                // 增量：跳过已下载过的作品（记录 + 本地文件夹双保险——
-                // 记录被清掉后，文件名里内置的作品标识仍能认出本地已有文件）
-                val doneIds = prefs.getBloggerDone()
-                val existingMarkers = withContext(Dispatchers.IO) { downloadManager.existingMarkers() }
-                val todo = listing.videos.filter {
-                    it.mediaId !in doneIds && downloadManager.workMarkerOf(it) !in existingMarkers
-                }
-                val workCount = listing.videos.map { profileWorkKeyOf(it) }.distinct().size
-                profileTotalWorks = maxOf(listing.total, workCount)
-                profileSkippedWorks = workCount - todo.map { profileWorkKeyOf(it) }.distinct().size
-                profileId = resolvedId
-                profileFetchComplete = !listing.guestLimited && !listing.truncated
-                if (todo.isEmpty()) {
-                    val guestHint = if (platform == Platform.DOUYIN && listing.guestLimited) "·游客" else ""
-                    h.tvProfileStatus.text = "${listing.author}：没有新作品（已下载 $workCount 个）" +
-                        if (guestHint.isNotEmpty()) "（游客仅含首页）" else ""
-                    h.cardProfileResult.visibility = View.VISIBLE
-                    h.tvProfileSummary.text = "共 $workCount 个作品 · 已全部下载过 · 没有新作品"
-                    h.layoutProfileQuality.visibility = View.GONE
-                    profileWorks = emptyList()
-                    profileAuthor = listing.author
-                    profileAvatar = listing.avatar
-                    profilePlatform = platform
-                    profileText = canonicalUrl
-                    savedProfileStore.upsert(
-                        SavedProfile(
+            val doneIds = prefs.getBloggerDone()
+            val existingMarkers = withContext(Dispatchers.IO) { downloadManager.existingMarkers() }
+            val groups = mutableListOf<ProfileDownloadGroup>()
+            var totalWorksAll = 0
+            var skippedWorksAll = 0
+            try {
+                // 2) 博主逐个拉列表：串行 + 随机间隔，单个失败不连坐
+                for ((idx, entry) in resolved.entries.withIndex()) {
+                    val (platform, resolvedId, canonicalUrl) = entry.value
+                    val label = if (resolved.size > 1) "[${idx + 1}/${resolved.size}] " else ""
+                    renderStatus("正在获取 ${label}${platform.displayName} 主页作品列表…")
+                    val fetched = fetchProfileListing(platform, resolvedId, isWorkKnown = null) { msg ->
+                        renderStatus(label + msg)
+                    }
+                    val listing = fetched.listing
+                    if (listing == null) {
+                        val hint = fetched.error.ifBlank { "接口风控，请稍后重试或更换网络" }
+                        issues.add("${shortenUrl(canonicalUrl)}：获取${platform.displayName}主页列表失败（$hint）")
+                        continue
+                    }
+
+                    // 增量：跳过已下载过的作品（记录 + 本地文件夹双保险）
+                    val todo = listing.videos.filter {
+                        it.mediaId !in doneIds && downloadManager.workMarkerOf(it) !in existingMarkers
+                    }
+                    val workCount = listing.videos.map { profileWorkKeyOf(it) }.distinct().size
+                    totalWorksAll += maxOf(listing.total, workCount)
+                    skippedWorksAll += workCount - todo.map { profileWorkKeyOf(it) }.distinct().size
+                    val fetchComplete = !listing.guestLimited && !listing.truncated
+                    val guestLimited = platform == Platform.DOUYIN && listing.guestLimited
+
+                    // 这个博主没有新作品：记入已保存博主，不进入待下载列表
+                    if (todo.isEmpty()) {
+                        val guestHint = if (guestLimited) "·游客" else ""
+                        savedProfileStore.upsert(
+                            SavedProfile(
+                                platform = platform,
+                                profileId = resolvedId,
+                                profileUrl = canonicalUrl,
+                                author = listing.author,
+                                avatarUrl = listing.avatar,
+                                lastCheckedAt = System.currentTimeMillis(),
+                                lastTotalWorks = maxOf(listing.total, workCount),
+                                completeFetch = fetchComplete,
+                                lastStatus = "已是最新$guestHint"
+                            )
+                        )
+                        issues.add("${listing.author}：没有新作品（已下载 $workCount 个）")
+                        continue
+                    }
+
+                    renderStatus("${label}${listing.author}：解析作品 0/${todo.size}")
+                    // 逐作补齐：列表已带直链的直接用；缺直链的走 DownloadManager.parseProfileWorks
+                    //（该平台全部可用通道轮换 + 失败自动重试 + 风控指数退避，串行推进）
+                    val (expandedList, successCount) = downloadManager.parseProfileWorks(todo, platform) { attempted, ok, total ->
+                        scope.launch { renderStatus("${label}${listing.author}：解析作品 $attempted/$total · 成功 $ok") }
+                    }
+                    // 有直链但缺体积的（快手 photoUrl 等）并行 HEAD 探测补齐
+                    val works = withContext(Dispatchers.IO) { downloadManager.probeSizes(expandedList) }
+                    if (works.isEmpty()) {
+                        issues.add("${listing.author}：${todo.size} 个作品全部解析失败")
+                        continue
+                    }
+                    groups.add(
+                        ProfileDownloadGroup(
                             platform = platform,
                             profileId = resolvedId,
-                            profileUrl = canonicalUrl,
+                            canonicalUrl = canonicalUrl,
                             author = listing.author,
-                            avatarUrl = listing.avatar,
-                            lastCheckedAt = System.currentTimeMillis(),
-                            lastTotalWorks = maxOf(listing.total, workCount),
-                            completeFetch = profileFetchComplete,
-                            lastStatus = "已是最新$guestHint"
+                            avatar = listing.avatar,
+                            works = works,
+                            successWorks = successCount,
+                            totalWorks = maxOf(listing.total, workCount),
+                            fetchComplete = fetchComplete,
+                            guestLimited = guestLimited
                         )
                     )
-                    return@launch
-                }
-
-                // 逐作补齐：列表已带直链的直接用（抖音/快手）；缺直链的走
-                // DownloadManager.parseProfileWorks——该平台全部可用通道轮换 +
-                // 失败自动重试 + 风控指数退避（串行推进，避免并发触发风控）
-                renderStatus("解析作品 0/${todo.size}")
-                val (expanded, successCount) = downloadManager.parseProfileWorks(
-                    todo, platform
-                ) { attempted, ok, total ->
-                    scope.launch { renderStatus("解析作品 $attempted/$total · 成功 $ok") }
-                }
-
-                // 有直链但缺体积的（快手 photoUrl 等）并行 HEAD 探测补齐
-                val works = withContext(Dispatchers.IO) { downloadManager.probeSizes(expanded) }
-
-                profileWorks = works
-                profileAuthor = listing.author
-                profileAvatar = listing.avatar
-                profilePlatform = platform
-                profileText = canonicalUrl
-                profileSuccessWorks = successCount
-                profileLabels = profileWorks.flatMap { it.qualities }.map { it.label }
-                    .distinct()
-                    .sortedBy { com.clipdownloader.model.MediaQuality.heightOf(it) }
-                profileSelectedLabel = profileLabels.lastOrNull()
-
-                if (profileWorks.isEmpty()) {
-                    h.tvProfileStatus.text = "解析失败：${todo.size} 个作品全部解析失败"
-                    h.cardProfileResult.visibility = View.GONE
-                    return@launch
-                }
-
-                // 画质滑块（与首页一致：左低右高，默认最高档）
-                if (profileLabels.size >= 2) {
-                    h.layoutProfileQuality.visibility = View.VISIBLE
-                    h.sliderProfileQuality.clearOnChangeListeners()
-                    h.sliderProfileQuality.valueFrom = 0f
-                    h.sliderProfileQuality.valueTo = (profileLabels.size - 1).toFloat()
-                    h.sliderProfileQuality.value = (profileLabels.size - 1).toFloat()
-                    h.sliderProfileQuality.setLabelFormatter { idx -> profileLabels[idx.toInt()] }
-                    h.tvProfileQualityLabel.text = profileLabels.last()
-                    h.sliderProfileQuality.addOnChangeListener { _, value, _ ->
-                        profileSelectedLabel = profileLabels[value.toInt()]
-                        h.tvProfileQualityLabel.text = profileSelectedLabel
-                        refreshProfileSummary()
+                    // 博主与博主之间留随机间隔，避免连续拉多个主页触发风控
+                    if (idx < resolved.size - 1) {
+                        renderStatus("防风控间隔等待中…")
+                        kotlinx.coroutines.delay(CommentGuard.jitterMs(2500L, 4500L))
                     }
-                } else {
-                    h.layoutProfileQuality.visibility = View.GONE
                 }
-                h.cardProfileResult.visibility = View.VISIBLE
-                // 抖音游客态只返回首页作品：明确提示登录后才能拿全量
-                val guestNote = if (platform == Platform.DOUYIN && listing.guestLimited)
-                    "\n（游客身份仅含最新作品；点「登录抖音」后重新解析可获取全部）" else ""
-                h.tvProfileStatus.text = "解析完成 · ${listing.author}$guestNote"
-                refreshProfileSummary()
             } finally {
                 downloadManager.removeParseProgressListener(listener)
+            }
+
+            // 3) 汇总结果（单链接时只有一组，行为与之前一致）
+            profileGroups = groups
+            profileParseIssues = issues
+            profileWorks = groups.flatMap { it.works }
+            profileSuccessWorks = groups.sumOf { it.successWorks }
+            profileTotalWorks = totalWorksAll
+            profileSkippedWorks = skippedWorksAll
+            val first = groups.firstOrNull()
+            profilePlatform = first?.platform
+            profileId = first?.profileId.orEmpty()
+            profileText = first?.canonicalUrl.orEmpty()
+            profileAuthor = first?.author.orEmpty()
+            profileAvatar = first?.avatar.orEmpty()
+            profileFetchComplete = groups.isNotEmpty() && groups.all { it.fetchComplete }
+            val issueText = buildString {
+                if (issues.isNotEmpty()) {
+                    append(issues.take(6).joinToString("\n"))
+                    if (issues.size > 6) append("\n…另有 ").append(issues.size - 6).append(" 条")
+                }
+            }
+
+            if (groups.isEmpty()) {
+                h.cardProfileResult.visibility = View.GONE
+                h.tvProfileStatus.text =
+                    if (issueText.isBlank()) "没有可下载的新作品" else "没有可下载的新作品\n$issueText"
                 profileParsing = false
                 syncProfileRefreshUi()
+                if (issues.isNotEmpty()) Toast.makeText(this@MainActivity, issues.first(), Toast.LENGTH_LONG).show()
+                return@launch
             }
+
+            // 画质滑块（跨博主汇总所有画质档；与首页一致：左低右高，默认最高档）
+            profileLabels = profileWorks.flatMap { it.qualities }.map { it.label }
+                .distinct()
+                .sortedBy { com.clipdownloader.model.MediaQuality.heightOf(it) }
+            profileSelectedLabel = profileLabels.lastOrNull()
+            if (profileLabels.size >= 2) {
+                h.layoutProfileQuality.visibility = View.VISIBLE
+                h.sliderProfileQuality.clearOnChangeListeners()
+                h.sliderProfileQuality.valueFrom = 0f
+                h.sliderProfileQuality.valueTo = (profileLabels.size - 1).toFloat()
+                h.sliderProfileQuality.value = (profileLabels.size - 1).toFloat()
+                h.sliderProfileQuality.setLabelFormatter { idx -> profileLabels[idx.toInt()] }
+                h.tvProfileQualityLabel.text = profileLabels.last()
+                h.sliderProfileQuality.addOnChangeListener { _, value, _ ->
+                    profileSelectedLabel = profileLabels[value.toInt()]
+                    h.tvProfileQualityLabel.text = profileSelectedLabel
+                    refreshProfileSummary()
+                }
+            } else {
+                h.layoutProfileQuality.visibility = View.GONE
+            }
+            h.cardProfileResult.visibility = View.VISIBLE
+            h.tvProfileStatus.text = buildString {
+                if (groups.size == 1) {
+                    append("解析完成 · ").append(groups[0].author)
+                } else {
+                    append("解析完成 · ").append(groups.size).append(" 位博主：")
+                        .append(groups.joinToString("、") { it.author })
+                }
+                if (groups.any { it.guestLimited }) {
+                    append("\n（抖音游客身份仅含最新作品；点「登录抖音」后重新解析可获取全部）")
+                }
+                // 被跳过的链接 / 失败的博主 / 没有新作品的博主：明确列出来，不静默丢弃
+                if (issueText.isNotBlank()) append('\n').append(issueText)
+            }.trim()
+            profileParsing = false
+            syncProfileRefreshUi()
+            refreshProfileSummary()
         }
+    }
+
+    /** 提示里用的链接短展示：去掉协议，过长截断 */
+    private fun shortenUrl(url: String): String {
+        val s = url.removePrefix("https://").removePrefix("http://").trimEnd('/')
+        return if (s.length > 42) s.take(42) + "…" else s
     }
 
     /** 同步主页解析 / 单条拉新 / 全部拉新相关的按钮禁用与加载状态 */
@@ -1300,7 +1424,7 @@ class MainActivity : AppCompatActivity() {
         return null
     }
 
-    /** 主页下载栏汇总行：共N/成功M/跳过K/总大小（总大小随所选画质实时变化） */
+    /** 主页下载栏汇总行：博主数/共N/成功M/跳过K/总大小（总大小随所选画质实时变化） */
     private fun refreshProfileSummary() {
         if (profileWorks.isEmpty()) return
         val h = binding.viewProfile
@@ -1310,9 +1434,11 @@ class MainActivity : AppCompatActivity() {
             val sz = MediaPickAdapter.displaySize(m, profileSelectedLabel)
             if (sz > 0) total += sz else hasUnknown = true
         }
-        val skipped = if (profileSkippedWorks > 0) " · 已下载过 ${profileSkippedWorks}" else ""
+        val skipped = if (profileSkippedWorks > 0) " · 已下载过 $profileSkippedWorks" else ""
+        // 待下载的博主数：多链接一次解析多位博主时明确标出，避免把多位博主的合计误读成一个人的作品数
+        val bloggers = if (profileGroups.size > 1) "${profileGroups.size} 位博主待下载 · " else ""
         h.tvProfileSummary.text =
-            "共 ${profileTotalWorks} 个作品$skipped · 解析成功 ${profileSuccessWorks} · " +
+            "${bloggers}共 ${profileTotalWorks} 个作品$skipped · 解析成功 ${profileSuccessWorks} · " +
                 "总大小 ${if (hasUnknown) "≥ " else ""}${DownloadsAdapter.formatBytes(total)}"
     }
 

@@ -47,7 +47,7 @@
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="粘贴博主主页链接（支持 B站 / 抖音 / 快手的主页地址或分享短链），解析后选择画质批量下载全部作品"
+                        android:text="粘贴博主主页链接（支持 B站 / 抖音 / 快手的主页地址或分享短链；可一次粘贴多个链接，逐个解析），解析后选择画质批量下载全部作品"
                         android:textSize="13sp"
                         android:textColor="?attr/colorOnSurfaceVariant"
                         android:layout_marginTop="4dp"
