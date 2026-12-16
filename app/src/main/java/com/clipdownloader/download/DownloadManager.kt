@@ -396,6 +396,10 @@ private const val LINE_BREAK = "\n"
         // 靠的是实际文件而非历史记录——记录被删后只要文件还在就不会重复下载
         val existingFiles = existingMarkerFiles()
 
+        // 见过的作品都登记 ID（作品标识 → 作品 ID）：之后给作品补评论不依赖下载记录还在
+        com.clipdownloader.util.WorkIdRegistry.get(context)
+            .registerAll(mediaList.map { workMarkerOf(it) to it.mediaId })
+
         // 每个作品一个目录：文案与发布时间取该作品第一个非音乐条目，
         // 同作品的所有文件（含背景音乐）共用这一套命名。
         // 本地已有该作品的文件时，新文件存进它原来的作品目录——覆盖重下是原地替换
@@ -1943,13 +1947,16 @@ private const val LINE_BREAK = "\n"
 
     /**
      * 为作品库里的抖音作品解析出平台侧 aweme_id（供详情页手动拉取 / 更新评论）：
-     * 优先用作品自身记录的 [mediaId]，为空时回查 `blogger_done` 中哈希匹配 [work.token] 的 ID
-     * （兼容此前主页下载的老作品）。
+     * 优先用作品自身记录的 [mediaId]；记录没了（被清空 / 旧作品迁进来）就查 [com.clipdownloader.util.WorkIdRegistry]
+     * 登记表；再没有就回查 `blogger_done` 中哈希匹配 [work.token] 的 ID（兼容更早的主页下载作品）。
      */
     fun resolveDouyinAwemeId(work: com.clipdownloader.model.LibraryWorks.Work): String? {
         if (work.platform != Platform.DOUYIN) return null
         val direct = work.mediaId.trim()
         if (direct.matches(Regex("\\d{6,}"))) return direct
+        com.clipdownloader.util.WorkIdRegistry.get(context).lookup(work.token)
+            ?.takeIf { it.matches(Regex("\\d{6,}")) }
+            ?.let { return it }
         return prefs.getBloggerDone().firstOrNull { id ->
             id.matches(Regex("\\d{6,}")) && workMarkerOf(Platform.DOUYIN, id) == work.token
         }

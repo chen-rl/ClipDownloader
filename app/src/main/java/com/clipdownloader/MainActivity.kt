@@ -1360,6 +1360,14 @@ class MainActivity : AppCompatActivity() {
                     else -> null
                 }
             }
+            // 列表里每个作品的 ID 都登记下来（作品标识 → 作品 ID）：下载记录被清、旧作品迁进私有空间之后，
+            // 靠这份登记表仍然认得出它们。拉一次主页列表就顺带把最近的作品重新对上 ID
+            listing?.videos?.takeIf { it.isNotEmpty() }?.let { videos ->
+                val registry = com.clipdownloader.util.WorkIdRegistry.get(this@MainActivity)
+                withContext(Dispatchers.IO) {
+                    registry.registerAll(videos.map { downloadManager.workMarkerOf(it) to it.mediaId })
+                }
+            }
             if (listing != null) break
             if (attempt < 3) {
                 val waitMs = attempt * 3000L

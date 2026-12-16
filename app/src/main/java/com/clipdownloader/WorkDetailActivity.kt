@@ -78,6 +78,8 @@ class WorkDetailActivity : AppCompatActivity() {
     )
 
     private var work: LibraryWorks.Work? = null
+    /** 这个作品的抖音作品 ID（拉评论要用）；null = 认不出（记录已清空 / 旧作品），在 [reload] 里解析一次 */
+    private var awemeId: String? = null
     private var commentsArchive: WorkComments.Archive? = null
     private var sortByHot: Boolean = true
     private var authorOnly: Boolean = false
@@ -228,6 +230,7 @@ class WorkDetailActivity : AppCompatActivity() {
                 return@launch
             }
             work = current
+            awemeId = downloadManager.resolveDouyinAwemeId(current)
             commentsArchive = pair.second
             bind(current)
             renderComments()
@@ -273,8 +276,7 @@ class WorkDetailActivity : AppCompatActivity() {
         val qState = commentQueue.stateOf(w.token)
         if (qState.active || qState.queuedPosition > 0) return
         if (commentQueue.circuitBreaker.isInCooldown()) return
-        val awemeId = downloadManager.resolveDouyinAwemeId(w)
-        if (awemeId.isNullOrBlank()) return
+        val awemeId = this.awemeId ?: return
 
         autoFetchTriedOnOpen = true
         fetchComments(isAuto = true)
@@ -284,13 +286,15 @@ class WorkDetailActivity : AppCompatActivity() {
         val w = work ?: return
         val archive = commentsArchive
         val isDouyin = w.platform == Platform.DOUYIN
+        // 认不出抖音 ID 的作品（记录已清空 / 旧作品）没法拉评论：不给「拉取」入口，空态里说明原因
+        val canFetch = isDouyin && awemeId != null
         val hasComments = archive != null && archive.comments.isNotEmpty()
         val qState = commentQueue.stateOf(w.token)
         val busy = qState.active || qState.queuedPosition > 0
         val cooldownText = commentQueue.circuitBreaker.cooldownSummary()
 
         binding.cardCommentToolbar.visibility = if (isDouyin || hasComments) View.VISIBLE else View.GONE
-        binding.btnCommentFetch.visibility = if (isDouyin) View.VISIBLE else View.GONE
+        binding.btnCommentFetch.visibility = if (canFetch) View.VISIBLE else View.GONE
         binding.btnCommentFetch.isEnabled = !busy
         binding.btnCommentFetch.text = when {
             qState.active -> "拉取中…"
@@ -341,10 +345,11 @@ class WorkDetailActivity : AppCompatActivity() {
                 !isDouyin -> "当前版本仅支持自动抓取抖音作品的评论"
                 busy -> qState.progress
                 archive != null -> "该作品暂无评论"
+                !canFetch -> NO_AWEME_ID_HINT
                 cooldownText.isNotBlank() -> "$cooldownText\n你可以稍后再试，或手动点下方按钮重试"
                 else -> "还没有保存评论\n拉取后会自动在作品文件夹生成 comments.json、comments.txt 与评论配图"
             }
-            binding.btnCommentsEmptyFetch.visibility = if (isDouyin) View.VISIBLE else View.GONE
+            binding.btnCommentsEmptyFetch.visibility = if (canFetch) View.VISIBLE else View.GONE
             binding.btnCommentsEmptyFetch.isEnabled = !busy
             binding.btnCommentsEmptyFetch.text = when {
                 qState.active -> "正在拉取评论…"
@@ -379,11 +384,9 @@ class WorkDetailActivity : AppCompatActivity() {
             if (!isAuto) Toast.makeText(this, "当前仅支持抓取抖音作品的评论", Toast.LENGTH_SHORT).show()
             return
         }
-        val awemeId = downloadManager.resolveDouyinAwemeId(w)
+        val awemeId = this.awemeId
         if (awemeId.isNullOrBlank()) {
-            if (!isAuto) {
-                Toast.makeText(this, "无法识别该作品的抖音 ID，请尝试重新下载该作品后再拉取评论", Toast.LENGTH_LONG).show()
-            }
+            // 认不出作品 ID：原因和办法已经写在空态里（见 renderComments），不用再弹提示
             return
         }
         lastFetchError = ""
@@ -587,6 +590,11 @@ class WorkDetailActivity : AppCompatActivity() {
     companion object {
         private const val EXTRA_TOKEN = "token"
         private val TIME_FMT = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+
+        /** 认不出抖音 ID 的作品：评论空态里的说明（原因 + 怎么办） */
+        private const val NO_AWEME_ID_HINT = "认不出这个作品的抖音 ID，暂时没法拉评论\n" +
+            "（下载记录已清空，或是旧版本下载 / 迁移进来的作品）\n" +
+            "到「主页下载」对该博主点一次「拉新」，最近的作品会自动重新认出；仍认不出的需要重新下载该作品"
 
         /** 打开某个作品的详情；[token] 是作品库里的定位键（[LibraryWorks.Work.token]） */
         fun start(context: Context, token: String) {
