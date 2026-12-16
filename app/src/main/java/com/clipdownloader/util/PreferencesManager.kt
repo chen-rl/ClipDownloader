@@ -43,13 +43,40 @@ class PreferencesManager(context: Context) {
     }
 
     /**
-     * 主页批量下载时自动抓评的作品数上限（防风控）：
-     * 0 = 仅单作品自动抓；5 = 单批 ≤ 5 个作品自动抓（默认）；10 = ≤ 10 个；-1 = 不限制。
+     * 后台自动补齐评论（默认开）：下载完成后，把所有还没有评论的抖音作品排队，在 App 前台慢速补齐，
+     * 不再需要一个个点开作品拉评论。
+     * 旧版本把「主页批量自动抓评上限」设成 0（仅单作品）的用户是明确不要批量抓评，升级后保持关闭。
      */
-    fun getCommentBatchLimit(): Int = prefs.getInt("comment_batch_limit", 5)
+    fun isCommentBackfillEnabled(): Boolean {
+        if (prefs.contains("comment_backfill_enabled")) return prefs.getBoolean("comment_backfill_enabled", true)
+        return prefs.getInt("comment_batch_limit", 5) != 0
+    }
 
-    fun setCommentBatchLimit(limit: Int) {
-        prefs.edit().putInt("comment_batch_limit", limit).apply()
+    fun setCommentBackfillEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("comment_backfill_enabled", enabled).apply()
+    }
+
+    /** 用户按了「暂停」：后台补齐先停着，作品库顶部可以继续 */
+    fun isCommentBackfillPaused(): Boolean = prefs.getBoolean("comment_backfill_paused", false)
+
+    fun setCommentBackfillPaused(paused: Boolean) {
+        prefs.edit().putBoolean("comment_backfill_paused", paused).apply()
+    }
+
+    /** 某个作品后台补齐连续没有进展的次数（到 [com.clipdownloader.model.CommentBackfillPlan.MAX_ATTEMPTS] 就不再自动补） */
+    fun getCommentFailCount(workToken: String): Int = prefs.getInt("comment_fail_$workToken", 0)
+
+    fun setCommentFailCount(workToken: String, count: Int) {
+        val key = "comment_fail_$workToken"
+        if (count <= 0) prefs.edit().remove(key).apply()
+        else prefs.edit().putInt(key, count).apply()
+    }
+
+    /** 上一次向抖音评论接口发请求的时刻（系统时间毫秒）：进程重启后也要和它隔够防风控间隔 */
+    fun getCommentLastRequestAt(): Long = prefs.getLong("comment_last_request_at", 0L)
+
+    fun setCommentLastRequestAt(atMs: Long) {
+        prefs.edit().putLong("comment_last_request_at", atMs).apply()
     }
 
     // === 解析模式：本地解析（开）/ 云端解析（关，云端失败不回落本地） ===

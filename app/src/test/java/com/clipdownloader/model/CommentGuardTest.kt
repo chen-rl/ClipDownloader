@@ -12,25 +12,6 @@ import kotlin.random.Random
 class CommentGuardTest {
 
     @Test
-    fun shouldAutoArchiveBatch_gatesProfileBatchesWhileAllowingSingleWorks() {
-        // 单作品不受主页批量上限限制（即便是 0 = 仅单作品自动）
-        assertTrue(CommentGuard.shouldAutoArchiveBatch(isProfile = false, uniqueWorkCount = 1, batchLimit = 0).allowed)
-        assertTrue(CommentGuard.shouldAutoArchiveBatch(isProfile = false, uniqueWorkCount = 1, batchLimit = 5).allowed)
-
-        // 主页批量：默认上限 5
-        assertTrue(CommentGuard.shouldAutoArchiveBatch(isProfile = true, uniqueWorkCount = 5, batchLimit = 5).allowed)
-        val blocked = CommentGuard.shouldAutoArchiveBatch(isProfile = true, uniqueWorkCount = 6, batchLimit = 5)
-        assertFalse(blocked.allowed)
-        assertTrue(blocked.reason.contains("6"))
-
-        // 上限 0：主页批量即便是 1 个也不自动抓
-        assertFalse(CommentGuard.shouldAutoArchiveBatch(isProfile = true, uniqueWorkCount = 1, batchLimit = 0).allowed)
-
-        // 上限 -1：不限
-        assertTrue(CommentGuard.shouldAutoArchiveBatch(isProfile = true, uniqueWorkCount = 100, batchLimit = -1).allowed)
-    }
-
-    @Test
     fun jitterMs_alwaysWithinBounds() {
         val rng = Random(42)
         repeat(50) {
@@ -39,6 +20,31 @@ class CommentGuardTest {
         }
         assertEquals(500L, CommentGuard.jitterMs(500L, 500L, rng))
         assertEquals(500L, CommentGuard.jitterMs(500L, 300L, rng))
+    }
+
+    @Test
+    fun paceDelays_stayWithinTheirBounds_andBackfillIsSlower() {
+        val rng = Random(7)
+        repeat(60) {
+            val page = CommentGuard.pageDelayMs(CommentGuard.Pace.NORMAL, rng)
+            val reply = CommentGuard.replyDelayMs(CommentGuard.Pace.NORMAL, rng)
+            val gap = CommentGuard.workGapMs(CommentGuard.Pace.NORMAL, rng)
+            assertTrue(page in CommentGuard.PAGE_DELAY_MIN_MS..CommentGuard.PAGE_DELAY_MAX_MS)
+            assertTrue(reply in CommentGuard.REPLY_DELAY_MIN_MS..CommentGuard.REPLY_DELAY_MAX_MS)
+            assertTrue(gap in CommentGuard.WORK_GAP_MIN_MS..CommentGuard.WORK_GAP_MAX_MS)
+
+            val bPage = CommentGuard.pageDelayMs(CommentGuard.Pace.BACKFILL, rng)
+            val bReply = CommentGuard.replyDelayMs(CommentGuard.Pace.BACKFILL, rng)
+            val bGap = CommentGuard.workGapMs(CommentGuard.Pace.BACKFILL, rng)
+            assertTrue(bPage in CommentGuard.BACKFILL_PAGE_DELAY_MIN_MS..CommentGuard.BACKFILL_PAGE_DELAY_MAX_MS)
+            assertTrue(bReply in CommentGuard.BACKFILL_REPLY_DELAY_MIN_MS..CommentGuard.BACKFILL_REPLY_DELAY_MAX_MS)
+            assertTrue(bGap in CommentGuard.BACKFILL_WORK_GAP_MIN_MS..CommentGuard.BACKFILL_WORK_GAP_MAX_MS)
+        }
+        // 后台补齐的每一个间隔下限都不低于常规节奏的上限（慢节奏确实更慢）
+        assertTrue(CommentGuard.BACKFILL_PAGE_DELAY_MIN_MS >= CommentGuard.PAGE_DELAY_MAX_MS)
+        assertTrue(CommentGuard.BACKFILL_REPLY_DELAY_MIN_MS >= CommentGuard.REPLY_DELAY_MAX_MS)
+        // 作品之间至少停 20 秒
+        assertEquals(20_000L, CommentGuard.BACKFILL_WORK_GAP_MIN_MS)
     }
 
     @Test
@@ -52,6 +58,31 @@ class CommentGuardTest {
         )
         assertEquals(listOf("c3", "c2", "c5"), CommentGuard.selectReplyThreads(candidates, maxThreads = 3))
         assertEquals(emptyList<String>(), CommentGuard.selectReplyThreads(candidates, maxThreads = 0))
+    }
+
+    @Test
+    fun waitBeforeNextWork_keepsGapAcrossProcessRestarts() {
+        val gap = 30_000L
+        // 这个进程里刚抓完上一个作品：一律隔满
+        assertEquals(gap, CommentGuard.waitBeforeNextWork(gap, 60_000L, previousTaskInProcess = true))
+        // 重启后：距上次请求 10 秒 → 再等 20 秒；已经过了 45 秒 → 不用等
+        assertEquals(20_000L, CommentGuard.waitBeforeNextWork(gap, 10_000L, previousTaskInProcess = false))
+        assertEquals(0L, CommentGuard.waitBeforeNextWork(gap, 45_000L, previousTaskInProcess = false))
+        // 不知道上次什么时候请求的 → 不等；系统时间被往回拨 → 按最坏情况隔满
+        assertEquals(0L, CommentGuard.waitBeforeNextWork(gap, null, previousTaskInProcess = false))
+        assertEquals(gap, CommentGuard.waitBeforeNextWork(gap, -3_600_000L, previousTaskInProcess = false))
+    }
+
+    @Test
+    fun backfillNetworkSuspend_growsOnConsecutiveFailures_andCapsAtTenMinutes() {
+        // 一次瞬时网络抖动只等 30 秒；连续失败逐次翻倍；最长 10 分钟
+        assertEquals(30_000L, CommentGuard.backfillNetworkSuspendMs(1))
+        assertEquals(60_000L, CommentGuard.backfillNetworkSuspendMs(2))
+        assertEquals(120_000L, CommentGuard.backfillNetworkSuspendMs(3))
+        assertEquals(480_000L, CommentGuard.backfillNetworkSuspendMs(5))
+        assertEquals(600_000L, CommentGuard.backfillNetworkSuspendMs(6))
+        assertEquals(600_000L, CommentGuard.backfillNetworkSuspendMs(50))
+        assertEquals(30_000L, CommentGuard.backfillNetworkSuspendMs(0))
     }
 
     @Test

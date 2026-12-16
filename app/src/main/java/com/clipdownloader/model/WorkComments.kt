@@ -84,7 +84,11 @@ object WorkComments {
         val totalCount: Int = 0,
         /** 是否因抓取上限或接口风控未抓完全部评论 */
         val truncated: Boolean = false,
-        val comments: List<Comment> = emptyList()
+        val comments: List<Comment> = emptyList(),
+        /** 主评没抓完（被风控或网络异常打断），后台补齐会接着补 */
+        val mainPending: Boolean = false,
+        /** 只抓了主评，楼中楼回复留给后台慢速补齐 */
+        val repliesPending: Boolean = false
     ) {
         /** 本地实际保存的一级评论 + 二级回复总条数 */
         fun savedItemCount(): Int = comments.size + comments.sumOf { it.replies.size }
@@ -206,7 +210,10 @@ object WorkComments {
             fetchedAt = maxOf(cleanNew.fetchedAt, cleanOld.fetchedAt),
             totalCount = total,
             truncated = cleanNew.truncated,
-            comments = mergedList
+            comments = mergedList,
+            // 「待补」标记以本次抓取的结果为准：本次抓完了就不再等后台补齐
+            mainPending = cleanNew.mainPending,
+            repliesPending = cleanNew.repliesPending
         )
     }
 
@@ -314,6 +321,8 @@ object WorkComments {
         append("评论：已保存 ${archive.comments.size} 条主评 / 共 $savedTotal 条含回复")
         if (archive.totalCount > 0) append("（平台共 ${archive.totalCount} 条）")
         if (archive.truncated) append(" [已按上限截断]")
+        if (archive.mainPending) append(" [主评待补齐]")
+        if (archive.repliesPending) append(" [回复待补齐]")
         appendLine()
         if (fetched.isNotBlank()) appendLine("抓取时间：$fetched")
         appendLine("========================================")

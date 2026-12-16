@@ -274,7 +274,8 @@ class WorkDetailActivity : AppCompatActivity() {
         if (!prefs.isSaveComments()) return
         if (commentsArchive != null) return
         val qState = commentQueue.stateOf(w.token)
-        if (qState.active || qState.queuedPosition > 0) return
+        // 正在拉取：直接复用进度。排在后台补齐队列里：下面照常入队，队列会把这个任务提到队首立即拉
+        if (qState.active) return
         if (commentQueue.circuitBreaker.isInCooldown()) return
         val awemeId = this.awemeId ?: return
 
@@ -325,6 +326,14 @@ class WorkDetailActivity : AppCompatActivity() {
                     if (archive.totalCount > 0) append("（平台共 ${WorkComments.formatCount(archive.totalCount.toLong())}）")
                     if (mediaCnt > 0) append(" · 配图 $mediaCnt 张")
                     if (timeText.isNotBlank()) append(" · 更新于 $timeText")
+                    // 被打断 / 只抓了主评的部分由后台补齐接着补
+                    if (archive.mainPending || archive.repliesPending) {
+                        val waiting = listOfNotNull(
+                            if (archive.mainPending) "主评还没抓完" else null,
+                            if (archive.repliesPending) "楼中楼回复还没抓" else null
+                        ).joinToString("、")
+                        append("\n$waiting，后台会慢慢补齐（点「更新评论」可立即拉）")
+                    }
                     if (lastFetchError.isNotBlank()) append("\n$lastFetchError")
                 }
             }

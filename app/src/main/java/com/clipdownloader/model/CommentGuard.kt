@@ -6,25 +6,54 @@ import kotlin.random.Random
  * 抖音评论抓取的防风控策略与熔断状态机（纯 Kotlin、无 Android 依赖，附单元测试）。
  *
  * 原则：宁可稳、宁可少抓几页，也绝不把已登录账号或本机 IP 刷进抖音滑块风控：
- * 1. 分入口设闸：单作品下载默认自动抓；主页批量超过阈值（默认 5 个）自动跳过，留到详情页按需拉；
- * 2. 随机抖动限速：翻页、回复、作品间均使用随机区间，避开固定节拍特征；
- * 3. 回复楼层软上限：爆款作品按「置顶 → 点赞高」只展开前 N 个高价值有回复楼层；
- * 4. 熔断冷却：连续 2 次风控信号（HTTP 403/429、200 空体、非 0 status_code）立刻熔断，
+ * 1. 随机抖动限速：翻页、回复、作品间均使用随机区间，避开固定节拍特征；
+ *    常规节奏（[Pace.NORMAL]）用于单作品下载后立即归档与手动拉取，
+ *    后台补齐（[Pace.BACKFILL]）用更慢的节奏、作品之间停得更久；
+ * 2. 回复楼层软上限：爆款作品按「置顶 → 点赞高」只展开前 N 个高价值有回复楼层；
+ * 3. 熔断冷却：连续 2 次风控信号（HTTP 403/429、200 空体、非 0 status_code）立刻熔断，
  *    丢弃后台排队并冷却 15 分钟；已登录态绝不反复硬撞。
  */
 object CommentGuard {
 
-    /** 翻页间隔（毫秒）：模拟正常翻阅节奏 */
+    // ---- 常规节奏（毫秒）----
+
+    /** 翻页间隔 */
     const val PAGE_DELAY_MIN_MS = 900L
     const val PAGE_DELAY_MAX_MS = 1600L
 
-    /** 楼中楼回复请求间隔（毫秒） */
+    /** 楼中楼回复请求间隔 */
     const val REPLY_DELAY_MIN_MS = 600L
     const val REPLY_DELAY_MAX_MS = 1200L
 
-    /** 全局串行队列中，两个作品之间的冷却间隔（毫秒） */
+    /** 全局串行队列中，两个作品之间的间隔 */
     const val WORK_GAP_MIN_MS = 2800L
     const val WORK_GAP_MAX_MS = 4800L
+
+    // ---- 后台补齐节奏（毫秒）：请求间隔约为常规的两倍，作品之间停 20–40 秒 ----
+
+    const val BACKFILL_PAGE_DELAY_MIN_MS = 2000L
+    const val BACKFILL_PAGE_DELAY_MAX_MS = 4000L
+    const val BACKFILL_REPLY_DELAY_MIN_MS = 1200L
+    const val BACKFILL_REPLY_DELAY_MAX_MS = 2400L
+    const val BACKFILL_WORK_GAP_MIN_MS = 20_000L
+    const val BACKFILL_WORK_GAP_MAX_MS = 40_000L
+
+    /**
+     * 后台补齐遇到网络异常（断网 / 超时 / DNS 失败）后暂停多久再试——不算风控，也不记作品失败。
+     * 先等 30 秒；连续失败逐次翻倍（30 秒 → 1 分钟 → 2 分钟 → … 最长 10 分钟），成功一次就回到 30 秒。
+     * 一次瞬时的 DNS 抖动不该让补齐停 10 分钟
+     */
+    const val BACKFILL_NETWORK_SUSPEND_MIN_MS = 30_000L
+    const val BACKFILL_NETWORK_SUSPEND_MAX_MS = 10L * 60L * 1000L
+
+    fun backfillNetworkSuspendMs(consecutiveFailures: Int): Long {
+        var ms = BACKFILL_NETWORK_SUSPEND_MIN_MS
+        var doubles = (consecutiveFailures - 1).coerceAtLeast(0)
+        while (ms < BACKFILL_NETWORK_SUSPEND_MAX_MS && doubles-- > 0) {
+            ms = minOf(ms * 2L, BACKFILL_NETWORK_SUSPEND_MAX_MS)
+        }
+        return ms
+    }
 
     /** 连续多少次风控信号触发熔断 */
     const val CONSECUTIVE_RISK_TO_TRIP = 2
@@ -32,46 +61,50 @@ object CommentGuard {
     /** 熔断后自动抓取暂停时长（15 分钟） */
     const val COOLDOWN_MS = 15L * 60L * 1000L
 
-    /** 批量自动抓评判定结果 */
-    data class BatchDecision(
-        val allowed: Boolean,
-        val reason: String = ""
-    )
-
-    /**
-     * 判断本批下载完成后是否允许后台自动抓评：
-     * - 单作品下载（[isProfile] == false）：只要有作品就允许；
-     * - 主页批量（[isProfile] == true）：
-     *   - [batchLimit] == 0：仅单作品自动抓，主页批量跳过；
-     *   - [batchLimit] > 0：仅当本批唯一作品数 ≤ [batchLimit] 才自动抓；
-     *   - [batchLimit] < 0：不限制（用户明确放开）。
-     */
-    fun shouldAutoArchiveBatch(
-        isProfile: Boolean,
-        uniqueWorkCount: Int,
-        batchLimit: Int
-    ): BatchDecision {
-        if (uniqueWorkCount <= 0) return BatchDecision(false, "本批无待归档作品")
-        if (!isProfile) return BatchDecision(true)
-        if (batchLimit == 0) {
-            return BatchDecision(
-                false,
-                "主页批量未开启自动抓评（共 $uniqueWorkCount 个作品），可在作品详情切到「评论」页签按需拉取"
-            )
-        }
-        if (batchLimit > 0 && uniqueWorkCount > batchLimit) {
-            return BatchDecision(
-                false,
-                "本批共 $uniqueWorkCount 个作品，超过批量防风控上限（$batchLimit 个），已跳过自动抓评，可在作品详情按需拉取"
-            )
-        }
-        return BatchDecision(true)
+    /** 请求节奏 */
+    enum class Pace {
+        /** 单作品下载后立即归档、手动拉取 */
+        NORMAL,
+        /** 后台补齐全部作品：更慢，作品之间停得更久 */
+        BACKFILL
     }
 
     /** 区间随机抖动延迟，保证 min <= 结果 <= max */
     fun jitterMs(minMs: Long, maxMs: Long, random: Random = Random.Default): Long {
         if (maxMs <= minMs) return minMs.coerceAtLeast(0L)
         return minMs + random.nextLong(maxMs - minMs + 1)
+    }
+
+    /**
+     * 开始抓下一个作品前还要等多久。
+     *
+     * @param sinceLastRequestMs 距上一次向评论接口发请求过了多久；null = 不知道（这个进程里没请求过，设置里也没记录）。
+     *   负数说明系统时间被往回拨过，按最坏情况处理
+     * @param previousTaskInProcess 这个进程里刚抓完上一个作品（不管重启前的情况，一律隔满）
+     */
+    fun waitBeforeNextWork(gapMs: Long, sinceLastRequestMs: Long?, previousTaskInProcess: Boolean): Long = when {
+        previousTaskInProcess -> gapMs
+        sinceLastRequestMs == null -> 0L
+        sinceLastRequestMs < 0L -> gapMs
+        else -> (gapMs - sinceLastRequestMs).coerceAtLeast(0L)
+    }
+
+    /** 评论翻页之间的间隔 */
+    fun pageDelayMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
+        Pace.NORMAL -> jitterMs(PAGE_DELAY_MIN_MS, PAGE_DELAY_MAX_MS, random)
+        Pace.BACKFILL -> jitterMs(BACKFILL_PAGE_DELAY_MIN_MS, BACKFILL_PAGE_DELAY_MAX_MS, random)
+    }
+
+    /** 楼中楼回复请求之间的间隔 */
+    fun replyDelayMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
+        Pace.NORMAL -> jitterMs(REPLY_DELAY_MIN_MS, REPLY_DELAY_MAX_MS, random)
+        Pace.BACKFILL -> jitterMs(BACKFILL_REPLY_DELAY_MIN_MS, BACKFILL_REPLY_DELAY_MAX_MS, random)
+    }
+
+    /** 队列里两个作品之间的间隔 */
+    fun workGapMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
+        Pace.NORMAL -> jitterMs(WORK_GAP_MIN_MS, WORK_GAP_MAX_MS, random)
+        Pace.BACKFILL -> jitterMs(BACKFILL_WORK_GAP_MIN_MS, BACKFILL_WORK_GAP_MAX_MS, random)
     }
 
     /** 根据主评上限给出每个作品最多展开多少个「有回复的楼层」，防止爆款单作品发出上百次 reply 请求 */

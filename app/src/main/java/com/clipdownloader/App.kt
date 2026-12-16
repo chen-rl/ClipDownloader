@@ -28,10 +28,13 @@ class App : Application() {
                 com.clipdownloader.util.PrivacyLockManager.enforceLockIfNeeded(activity)
             }
             override fun onActivityStarted(activity: Activity) {
+                startedActivities++
                 activeActivityRef = WeakReference(activity)
             }
             override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) {
+                startedActivities = (startedActivities - 1).coerceAtLeast(0)
+            }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) {
                 if (activeActivityRef?.get() === activity) activeActivityRef = null
@@ -44,10 +47,15 @@ class App : Application() {
         const val CHANNEL_ID_RESULT = "download_result"
 
         @Volatile private var activeActivityRef: WeakReference<Activity>? = null
+        @Volatile private var startedActivities = 0
 
         /** 当前处于前台的 Activity（用于后台触发抖音评论抓取时按需用 WebView 刷新网页身份） */
         @JvmStatic
         fun currentActivity(): Activity? = activeActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
+        /** App 是否在前台（有已启动的 Activity）。后台补齐评论只在前台进行，退到后台就等着 */
+        @JvmStatic
+        fun isForeground(): Boolean = startedActivities > 0
 
         /** 0=跟随系统 1=浅色 2=深色 */
         @JvmStatic fun applyTheme(mode: Int) {

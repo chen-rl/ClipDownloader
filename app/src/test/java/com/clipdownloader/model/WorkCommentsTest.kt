@@ -168,6 +168,50 @@ class WorkCommentsTest {
     }
 
     @Test
+    fun pendingFlags_roundTripFollowLatestFetch_andOldArchivesCountAsComplete() {
+        val dir = tmp.newFolder("2026-12-01_待补作品_8c31e7ab12")
+        val c1 = WorkComments.Comment(id = "c1", userName = "甲", text = "评论1", replyTotal = 3)
+
+        // 后台先只抓主评：存盘时标记「回复待补」，读出来还在，TXT 里也写明
+        val first = WorkComments.Archive(
+            platform = Platform.DOUYIN, workId = "aweme1", workToken = "8c31e7ab12", fetchedAt = 1000L,
+            totalCount = 5, comments = listOf(c1), repliesPending = true
+        )
+        WorkComments.save(dir, first)
+        val loaded = WorkComments.load(dir)!!
+        assertTrue(loaded.repliesPending)
+        assertFalse(loaded.mainPending)
+        assertTrue(WorkComments.txtFile(dir).readText(Charsets.UTF_8).contains("[回复待补齐]"))
+
+        // 之后补回复：合并结果以这次为准，标记清掉，回复合并进对应的楼层
+        val second = loaded.copy(
+            fetchedAt = 2000L,
+            repliesPending = false,
+            comments = listOf(
+                c1.copy(replies = listOf(WorkComments.CommentReply(id = "r1", text = "回复")))
+            )
+        )
+        val merged = WorkComments.merge(loaded, second)
+        assertFalse(merged.repliesPending)
+        assertFalse(merged.mainPending)
+        assertEquals(1, merged.comments.first().replies.size)
+        assertEquals(2000L, merged.fetchedAt)
+
+        // 被打断：标记「主评待补」也要原样带过去
+        val cut = merged.copy(mainPending = true)
+        assertTrue(WorkComments.merge(merged, cut).mainPending)
+
+        // 旧版本存的档案没有这两个字段：读出来当作已完整，不会被误判成待补
+        WorkComments.jsonFile(dir).writeText(
+            """{"schemaVersion":1,"platform":"DOUYIN","workId":"x","workToken":"8c31e7ab12",""" +
+                """"workTitle":"","workAuthor":"","fetchedAt":1,"totalCount":0,"truncated":true,"comments":[]}"""
+        )
+        val old = WorkComments.load(dir)!!
+        assertFalse(old.mainPending)
+        assertFalse(old.repliesPending)
+    }
+
+    @Test
     fun filterAndSort_supportsHotTimeAuthorOnlyAndKeywordSearch() {
         val list = listOf(
             WorkComments.Comment(id = "1", userName = "普通", text = "不错", likeCount = 50, createTimeMs = 1000L),

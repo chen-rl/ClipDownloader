@@ -77,6 +77,14 @@ class MainActivity : AppCompatActivity() {
     private var savedProfilesListener: ((List<SavedProfile>) -> Unit)? = null
     private var commentDoneListener: ((com.clipdownloader.download.CommentArchiveQueue.CompletionEvent) -> Unit)? = null
 
+    /** 后台补齐评论：作品库顶部的进度条 + 设置页的状态说明都跟着它刷新 */
+    private var commentBackfill: com.clipdownloader.download.CommentBackfill? = null
+    private var backfillListener: (() -> Unit)? = null
+
+    /** 评论队列的状态变化（进行到第几页、在等什么）：作品库顶部那行状态要跟着变 */
+    private var commentStateListener: (() -> Unit)? = null
+    private var backfillRenderPosted = false
+
     /** 本次进程内是否已弹过通知权限申请（避免每次 onResume 都弹） */
     private var notifPermissionPrompted = false
 
@@ -232,11 +240,17 @@ class MainActivity : AppCompatActivity() {
         }
         com.clipdownloader.download.CommentArchiveQueue.get(this)
             .addCompletionListener(commentDoneListener!!)
+        // 后台补齐评论（下载后把所有没评论的作品排队慢速补齐）；监听等设置页建好后再挂
+        commentBackfill = com.clipdownloader.download.CommentBackfill.get(this)
         setupBottomNav()
         setupHome()
         setupDownloads()
         setupProfileDownloads()
         setupSettings()
+        backfillListener = { scheduleBackfillRender() }
+        commentBackfill?.addListener(backfillListener!!)
+        commentStateListener = { scheduleBackfillRender() }
+        com.clipdownloader.download.CommentArchiveQueue.get(this).addStateListener(commentStateListener!!)
         requestPermissions()
 
         // 监听进程级前后台切换：只在真正从后台回到前台时标记一次剪贴板检查，
@@ -1361,12 +1375,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             // 列表里每个作品的 ID 都登记下来（作品标识 → 作品 ID）：下载记录被清、旧作品迁进私有空间之后，
-            // 靠这份登记表仍然认得出它们。拉一次主页列表就顺带把最近的作品重新对上 ID
+            // 靠这份登记表仍然认得出它们、能补评论。拉一次主页列表就顺带把最近的作品重新对上 ID
             listing?.videos?.takeIf { it.isNotEmpty() }?.let { videos ->
                 val registry = com.clipdownloader.util.WorkIdRegistry.get(this@MainActivity)
                 withContext(Dispatchers.IO) {
                     registry.registerAll(videos.map { downloadManager.workMarkerOf(it) to it.mediaId })
                 }
+                // 列表里可能有刚重新认出 ID 的旧作品（没有新作品可下载、不会走下载完成那条路）：立刻重算一次待补清单
+                com.clipdownloader.download.CommentBackfill.get(this@MainActivity).requestScan()
             }
             if (listing != null) break
             if (attempt < 3) {
@@ -1578,6 +1594,11 @@ class MainActivity : AppCompatActivity() {
             libraryAuthorFilter = null
             renderLibrary()
         }
+        // 补齐进度条右边的按钮：暂停 / 继续后台补齐评论
+        l.btnLibraryBackfillToggle.setOnClickListener {
+            val bf = commentBackfill ?: return@setOnClickListener
+            if (bf.progress.paused) bf.resume() else bf.pause()
+        }
     }
 
     /**
@@ -1660,6 +1681,80 @@ class MainActivity : AppCompatActivity() {
                 com.clipdownloader.model.LibraryGroups.group(works).authors.firstOrNull { it.key == old.key }
             }?.let { libraryAuthorFilter = it }
             renderLibrary()
+        }
+    }
+
+    // ==================== 后台补齐评论 ====================
+
+    /** 队列状态、待补数量一变就刷新作品库顶部那行；同一帧内的多次通知合并成一次 */
+    private val backfillRender = Runnable {
+        backfillRenderPosted = false
+        renderBackfill()
+    }
+
+    private fun scheduleBackfillRender() {
+        if (backfillRenderPosted) return
+        backfillRenderPosted = true
+        uiHandler.post(backfillRender)
+    }
+
+    /** 作品库顶部的补齐进度：还有作品没补完时显示，右边可以暂停 / 继续 */
+    private fun renderBackfill() {
+        val bf = commentBackfill ?: return
+        val p = bf.progress
+        val l = binding.viewLibrary
+        val show = !p.isEmpty || p.skipped > 0 || p.unlinked > 0
+        l.layoutLibraryBackfill.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val status = com.clipdownloader.download.CommentArchiveQueue.get(this).backfillStatusText()
+        l.tvLibraryBackfill.text = buildString {
+            append(
+                when {
+                    p.isEmpty -> "评论已补齐"
+                    p.paused -> "评论补齐已暂停"
+                    else -> "后台补齐评论中"
+                }
+            )
+            val parts = listOfNotNull(
+                if (p.mainPending > 0) "主评还差 ${p.mainPending} 个作品" else null,
+                if (p.repliesPending > 0) "回复还差 ${p.repliesPending} 个作品" else null
+            )
+            if (parts.isNotEmpty()) append("：").append(parts.joinToString(" · "))
+            if (p.skipped > 0) append("\n另有 ${p.skipped} 个作品多次失败已跳过（点开作品手动拉取可重试）")
+            if (p.unlinked > 0) {
+                append("\n另有 ${p.unlinked} 个旧作品认不出抖音 ID，补不了（对该博主「拉新」一次可重新认出最近的作品）")
+            }
+            if (status.isNotBlank()) append("\n").append(status)
+        }
+        l.btnLibraryBackfillToggle.visibility = if (p.isEmpty) View.GONE else View.VISIBLE
+        l.btnLibraryBackfillToggle.text = if (p.paused) "继续" else "暂停"
+        refreshCommentBackfillSummary()
+    }
+
+    /** 设置页「后台自动补齐评论」下面的状态说明 */
+    private fun refreshCommentBackfillSummary() {
+        if (!::binding.isInitialized) return
+        val s = binding.viewSettings
+        val p = commentBackfill?.progress ?: com.clipdownloader.download.CommentBackfill.Progress()
+        val saveOn = prefs.isSaveComments()
+        val enabled = prefs.isCommentBackfillEnabled()
+        s.switchCommentBackfill.isEnabled = saveOn
+        s.tvCommentBackfill.text = when {
+            !saveOn -> "「下载时同时保存评论」已关闭，不会自动补齐"
+            !enabled -> "已关闭：只有点开作品的「评论」页签时才会拉取"
+            p.isEmpty && p.skipped == 0 && p.unlinked == 0 -> "全部作品的评论都已补齐"
+            p.isEmpty -> "能认出的作品评论都已补齐；另有 ${p.skipped + p.unlinked} 个暂时补不了（作品库顶部有说明）"
+            else -> buildString {
+                append(if (p.paused) "已暂停" else "正在后台慢速补齐").append("：")
+                append(
+                    listOfNotNull(
+                        if (p.mainPending > 0) "主评还差 ${p.mainPending} 个" else null,
+                        if (p.repliesPending > 0) "回复还差 ${p.repliesPending} 个" else null
+                    ).joinToString(" · ").ifBlank { "没有待补的作品" }
+                )
+                if (p.skipped > 0) append("，${p.skipped} 个多次失败已跳过")
+                append("（作品库顶部可暂停 / 继续）")
+            }
         }
     }
 
@@ -1950,42 +2045,28 @@ class MainActivity : AppCompatActivity() {
             prefs.setSaveBgm(checked)
         }
 
-        // 抖音作品评论与回复保存（默认开，按防风控策略自动拉取单作品/小批量；详情页也支持自动补拉与手动更新）
+        // 抖音作品评论与回复保存（默认开；下载后由后台补齐队列慢速补全，详情页可手动更新）
         s.switchSaveComments.isChecked = prefs.isSaveComments()
         s.switchSaveComments.setOnCheckedChangeListener { _, checked ->
             prefs.setSaveComments(checked)
             if (!checked) {
                 com.clipdownloader.download.CommentArchiveQueue.get(this).cancelPendingAuto()
             }
+            commentBackfill?.refresh()
+            refreshCommentBackfillSummary()
         }
-        fun refreshCommentBatchLimitSummary() {
-            val bl = prefs.getCommentBatchLimit()
-            s.tvCommentBatchLimit.text = when {
-                bl == 0 -> "仅单作品自动抓（主页批量不自动，可在详情页按需拉）"
-                bl < 0 -> "不限制（大批量可能触发抖音风控）"
-                else -> "单批最多 $bl 个作品（超出可在作品详情按需拉取）"
+
+        // 后台自动补齐评论（默认开）：下载完成后所有还没评论的作品排队慢速补，不用一个个点开
+        s.switchCommentBackfill.isChecked = prefs.isCommentBackfillEnabled()
+        s.switchCommentBackfill.setOnCheckedChangeListener { _, checked ->
+            prefs.setCommentBackfillEnabled(checked)
+            if (!checked) {
+                com.clipdownloader.download.CommentArchiveQueue.get(this).cancelPendingBackfill()
             }
+            commentBackfill?.refresh()
+            refreshCommentBackfillSummary()
         }
-        refreshCommentBatchLimitSummary()
-        s.layoutCommentBatchLimit.setOnClickListener {
-            val options = intArrayOf(0, 5, 10, -1)
-            val labels = arrayOf(
-                "仅单作品自动抓（主页批量不自动 · 最稳）",
-                "单批最多 5 个作品（推荐 · 防风控）",
-                "单批最多 10 个作品",
-                "不限制（首次下整页博主可能触发风控）"
-            )
-            val cur = options.indexOf(prefs.getCommentBatchLimit()).let { if (it >= 0) it else 1 }
-            android.app.AlertDialog.Builder(this)
-                .setTitle("主页批量自动抓评上限（防风控）")
-                .setSingleChoiceItems(labels, cur) { dialog, which ->
-                    prefs.setCommentBatchLimit(options[which])
-                    refreshCommentBatchLimitSummary()
-                    dialog.dismiss()
-                }
-                .setNegativeButton("取消", null)
-                .show()
-        }
+        refreshCommentBackfillSummary()
         fun refreshCommentLimitSummary() {
             val lim = prefs.getCommentLimit()
             val rep = com.clipdownloader.model.CommentGuard.maxRepliesPerThread(lim)
@@ -2604,5 +2685,10 @@ class MainActivity : AppCompatActivity() {
         commentDoneListener?.let {
             com.clipdownloader.download.CommentArchiveQueue.get(this).removeCompletionListener(it)
         }
+        backfillListener?.let { commentBackfill?.removeListener(it) }
+        commentStateListener?.let {
+            com.clipdownloader.download.CommentArchiveQueue.get(this).removeStateListener(it)
+        }
+        uiHandler.removeCallbacks(backfillRender)
     }
 }
