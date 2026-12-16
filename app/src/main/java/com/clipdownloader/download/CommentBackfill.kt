@@ -170,6 +170,8 @@ class CommentBackfill private constructor(context: Context) {
         val registry = com.clipdownloader.util.WorkIdRegistry.get(appContext)
         for (w in works) {
             if (w.platform != Platform.DOUYIN || w.dir.isBlank() || w.token.isBlank()) continue
+            // 最早版本的平铺作品没有作品文件夹，评论无处可放：不补，也不算进「认不出 ID」
+            if (w.isLegacyFlat) continue
             // 作品 ID：记录里的 → ID 登记表 → 「已下载作品 ID」反查
             val id = w.mediaId.trim().takeIf { ID_REGEX.matches(it) }
                 ?: registry.lookup(w.token)?.takeIf { ID_REGEX.matches(it) }

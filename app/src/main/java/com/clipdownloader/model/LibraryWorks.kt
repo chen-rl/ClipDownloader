@@ -55,7 +55,9 @@ object LibraryWorks {
         /** 平台侧作品 ID（如抖音 aweme_id；用于详情页拉取/更新评论） */
         val mediaId: String = "",
         /** 本地已保存的评论与回复总条数（0 = 未保存评论） */
-        val commentCount: Int = 0
+        val commentCount: Int = 0,
+        /** 最早版本的平铺作品：文件直接堆在博主文件夹里（文件名形如 `…_m<标识>_…`），没有自己的作品文件夹 */
+        val isLegacyFlat: Boolean = false
     )
 
     /**
@@ -160,7 +162,8 @@ object LibraryWorks {
                     ?: items.firstOrNull { it.isVideo }?.path.orEmpty(),
                 coverUrl = d.coverUrl,
                 mediaId = d.mediaId.ifBlank { commentSummary.workId },
-                commentCount = commentSummary.savedCount
+                commentCount = commentSummary.savedCount,
+                isLegacyFlat = d.legacy
             )
         }
     }

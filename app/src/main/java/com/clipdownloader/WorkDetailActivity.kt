@@ -354,6 +354,7 @@ class WorkDetailActivity : AppCompatActivity() {
                 !isDouyin -> "当前版本仅支持自动抓取抖音作品的评论"
                 busy -> qState.progress
                 archive != null -> "该作品暂无评论"
+                w.isLegacyFlat -> LEGACY_FLAT_HINT
                 !canFetch -> NO_AWEME_ID_HINT
                 cooldownText.isNotBlank() -> "$cooldownText\n你可以稍后再试，或手动点下方按钮重试"
                 else -> "还没有保存评论\n拉取后会自动在作品文件夹生成 comments.json、comments.txt 与评论配图"
@@ -604,6 +605,10 @@ class WorkDetailActivity : AppCompatActivity() {
         private const val NO_AWEME_ID_HINT = "认不出这个作品的抖音 ID，暂时没法拉评论\n" +
             "（下载记录已清空，或是旧版本下载 / 迁移进来的作品）\n" +
             "到「主页下载」对该博主点一次「拉新」，最近的作品会自动重新认出；仍认不出的需要重新下载该作品"
+
+        /** 最早版本的平铺作品：评论空态里的说明（不支持补评论，也别建议去「拉新」——对它们没用） */
+        private const val LEGACY_FLAT_HINT = "这是最早版本下载的作品：文件直接放在博主文件夹里，没有作品文件夹，" +
+            "所以不支持拉取评论（文件照常可以打开、分享）"
 
         /** 打开某个作品的详情；[token] 是作品库里的定位键（[LibraryWorks.Work.token]） */
         fun start(context: Context, token: String) {

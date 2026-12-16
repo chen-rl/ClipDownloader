@@ -1,6 +1,7 @@
 package com.clipdownloader.model
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -142,9 +143,12 @@ class LibraryWorksTest {
         assertEquals(1_794_851_452_000L, live.publishTimeMs)
         assertEquals(2, live.files.size)
         assertEquals("动图", live.typeLabel)
+        // 有作品文件夹的不是平铺作品；旧版平铺文件要标出来（它们不支持补评论）
+        assertFalse(live.isLegacyFlat)
         val clip = works.first { it.token != liveToken }
         assertEquals("人太多", clip.title)
         assertEquals(900L, clip.files.first().sizeBytes)
+        assertTrue(clip.isLegacyFlat)
         assertTrue(still.endsWith("_01_cover.webp"))
     }
 
