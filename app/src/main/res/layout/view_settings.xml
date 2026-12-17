@@ -1042,7 +1042,7 @@
                             android:id="@+id/tv_comment_backfill"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="下载完成后，所有还没评论的作品自动排队慢速补齐（只在 App 打开时进行）"
+                            android:text="下载完成后，所有还没评论的作品自动排队慢速补齐（退到后台、熄屏时靠常驻通知继续，见下方）"
                             android:textSize="12sp"
                             android:textColor="?attr/colorOnSurfaceVariant"
                             android:layout_marginTop="2dp" />
@@ -1053,6 +1053,50 @@
                         android:id="@+id/switch_comment_backfill"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content" />
+
+                </LinearLayout>
+
+                <!-- 熄屏时继续补齐：请用户允许「不受电池优化影响」 -->
+                <LinearLayout
+                    android:id="@+id/layout_comment_battery"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:padding="12dp"
+                    android:gravity="center_vertical"
+                    android:background="?attr/selectableItemBackground">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="熄屏时也继续补齐"
+                            android:textSize="15sp"
+                            android:textColor="?attr/colorOnSurface" />
+
+                        <TextView
+                            android:id="@+id/tv_comment_battery"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="补齐时通知栏会有一条常驻通知"
+                            android:textSize="12sp"
+                            android:textColor="?attr/colorOnSurfaceVariant"
+                            android:layout_marginTop="2dp" />
+
+                    </LinearLayout>
+
+                    <TextView
+                        android:id="@+id/tv_comment_battery_action"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="去设置 ›"
+                        android:textSize="13sp"
+                        android:textColor="?attr/colorPrimary" />
 
                 </LinearLayout>
 

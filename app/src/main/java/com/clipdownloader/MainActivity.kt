@@ -1756,6 +1756,44 @@ class MainActivity : AppCompatActivity() {
                 append("（作品库顶部可暂停 / 继续）")
             }
         }
+        refreshCommentBatterySummary()
+    }
+
+    /** 设置页「熄屏时也继续补齐」的状态说明 */
+    private fun refreshCommentBatterySummary() {
+        if (!::binding.isInitialized) return
+        val s = binding.viewSettings
+        val ok = com.clipdownloader.download.CommentBackfillService.isIgnoringBatteryOptimizations(this)
+        s.tvCommentBattery.text = if (ok) {
+            "已允许「不受电池优化影响」：熄屏后也会接着补（补齐时通知栏有一条常驻通知）"
+        } else {
+            "补齐时通知栏会有一条常驻通知。手机熄屏久了系统会限制后台联网，请允许本应用「不受电池优化影响」；" +
+                "部分手机还要在系统设置里允许本应用后台运行"
+        }
+        s.tvCommentBatteryAction.text = if (ok) "已允许" else "去设置 ›"
+    }
+
+    /** 弹系统的「不受电池优化影响」确认框（系统不支持时退回到电池优化列表页） */
+    private fun requestIgnoreBatteryOptimizations() {
+        val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            Toast.makeText(this, "已经允许过了", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:$packageName")
+                )
+            )
+        } catch (e: Exception) {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (e2: Exception) {
+                Toast.makeText(this, "打不开系统设置，请手动到电池设置里允许本应用后台运行", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     // ==================== 设置页 ====================
@@ -2067,6 +2105,9 @@ class MainActivity : AppCompatActivity() {
             refreshCommentBackfillSummary()
         }
         refreshCommentBackfillSummary()
+
+        // 熄屏时继续补齐：手机熄屏久了系统会限制后台联网，请用户允许本应用「不受电池优化影响」
+        s.layoutCommentBattery.setOnClickListener { requestIgnoreBatteryOptimizations() }
         fun refreshCommentLimitSummary() {
             val lim = prefs.getCommentLimit()
             val rep = com.clipdownloader.model.CommentGuard.maxRepliesPerThread(lim)
@@ -2620,6 +2661,8 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         if (::binding.isInitialized) {
             refreshPermissionStatus()
+            // 从系统的电池优化确认框回来，刷新「熄屏时也继续补齐」的状态
+            refreshCommentBatterySummary()
             // 从设置改过应用锁 / 防截屏后回到前台，立即按最新偏好重打标记
             com.clipdownloader.util.PrivacyLockManager.applySecureFlag(this)
             // 仍处于锁定态时不做剪贴板自动下载等任何内容操作，由 App.ActivityLifecycleCallbacks 统一拉起锁屏

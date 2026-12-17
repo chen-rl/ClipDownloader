@@ -53,7 +53,7 @@ class App : Application() {
         @JvmStatic
         fun currentActivity(): Activity? = activeActivityRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
-        /** App 是否在前台（有已启动的 Activity）。后台补齐评论只在前台进行，退到后台就等着 */
+        /** App 是否在前台（有已启动的 Activity）。后台补齐评论在 App 前台或补齐评论的前台服务在跑时进行 */
         @JvmStatic
         fun isForeground(): Boolean = startedActivities > 0
 

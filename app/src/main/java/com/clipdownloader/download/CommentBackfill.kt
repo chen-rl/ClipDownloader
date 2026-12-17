@@ -131,6 +131,7 @@ class CommentBackfill private constructor(context: Context) {
     fun pause() {
         prefs.setCommentBackfillPaused(true)
         queue.cancelPendingBackfill()
+        CommentBackfillService.stop(appContext)
         publish(progress.copy(paused = true))
     }
 
@@ -153,6 +154,7 @@ class CommentBackfill private constructor(context: Context) {
         rescanJob?.cancel()
         if (!prefs.isSaveComments() || !prefs.isCommentBackfillEnabled()) {
             publish(Progress())
+            CommentBackfillService.stop(appContext)
             return
         }
         val works = LibraryWorks.build(
@@ -213,7 +215,16 @@ class CommentBackfill private constructor(context: Context) {
                     "，入队 ${plan.mainTokens.size + plan.replyTokens.size}（${if (mainPhase) "主评" else "回复"}阶段）"
                 }
         )
-        if (plan.isEmpty || paused) return
+        if (plan.isEmpty || paused) {
+            // 没有待补的作品，或用户暂停了：常驻通知的前台服务停掉
+            CommentBackfillService.stop(appContext)
+            return
+        }
+        // 有待补的作品：让前台服务跟着跑，App 退到后台、熄屏之后也能接着补
+        CommentBackfillService.start(
+            appContext,
+            notificationText(mainPending = plan.mainTokens.size, repliesPending = plan.replyTokens.size)
+        )
 
         // 熔断冷却期间不入队：等冷却结束后重算
         val cooldown = queue.circuitBreaker.remainingCooldownMs()
@@ -243,6 +254,16 @@ class CommentBackfill private constructor(context: Context) {
             enqueued++
         }
         LogFile.d(TAG, "本次入队 $enqueued 个")
+    }
+
+    /** 常驻通知上的文字：只有进度数字，不出现作品标题或文案 */
+    private fun notificationText(mainPending: Int, repliesPending: Int): String = buildString {
+        append("评论补齐中")
+        val parts = listOfNotNull(
+            if (mainPending > 0) "主评还差 $mainPending 个作品" else null,
+            if (repliesPending > 0) "回复还差 $repliesPending 个作品" else null
+        )
+        if (parts.isNotEmpty()) append("：").append(parts.joinToString(" · "))
     }
 
     private fun scheduleRescan(delayMs: Long) {

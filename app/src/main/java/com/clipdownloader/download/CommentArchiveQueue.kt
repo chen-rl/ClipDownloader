@@ -31,7 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * - 按 `workToken` 自动去重：详情页打开正在后台抓的作品时直接复用到同一进度，不发第二份请求；
  * - 用户在详情页触发的交互任务插队到队首；后台任务排在其后，作品之间留随机冷却；
  * - 共享 [CommentGuard.CircuitBreaker]：触发风控熔断后立刻清空剩余后台排队并冷却 15 分钟；
- * - 后台补齐任务（[Task.isBackfill]）用更慢的节奏，只在 App 位于前台时进行，
+ * - 后台补齐任务（[Task.isBackfill]）用更慢的节奏，App 在前台、或补齐评论的前台服务（[CommentBackfillService]）在跑时进行，
  *   遇到网络异常时暂停一段时间再试（不记为作品失败）；
  * - 每次进度更新与任务结束通过主线程监听器回推给 `WorkDetailActivity` 与 `MainActivity`。
  */
@@ -47,7 +47,7 @@ class CommentArchiveQueue private constructor(context: Context) {
         val isAuto: Boolean = true,
         /** 抓哪些：一次抓全 / 只抓主评 / 只补回复 */
         val phase: DouyinCommentFetcher.Phase = DouyinCommentFetcher.Phase.FULL,
-        /** true = 后台补齐任务：慢节奏、只在前台进行、网络异常时暂停而不是记失败 */
+        /** true = 后台补齐任务：慢节奏、App 在前台或前台服务在跑时才进行、网络异常时暂停而不是记失败 */
         val isBackfill: Boolean = false,
         /** 后台补齐任务的批次号：暂停 / 关闭开关时批次号加一，之前排队的补齐任务全部作废 */
         val backfillGen: Int = 0,
@@ -210,6 +210,15 @@ class CommentArchiveQueue private constructor(context: Context) {
             task.isBackfill -> synchronized(lock) { activeProgress }
             else -> ""
         }
+    }
+
+    /** 是否有后台补齐任务正在跑（不是在等待条件） */
+    fun isBackfillTaskRunning(): Boolean =
+        backfillHoldReason.isBlank() && synchronized(lock) { activeTask?.isBackfill == true }
+
+    /** 叫醒正在等待的后台补齐任务，让它立刻重新看一眼条件是否满足（比如常驻通知的服务起来了） */
+    fun wakeBackfill() {
+        wakeSignal.tryEmit(Unit)
     }
 
     /** 查询指定作品当前是否正在拉取或排队中 */
@@ -413,7 +422,7 @@ class CommentArchiveQueue private constructor(context: Context) {
     }
 
     /**
-     * 后台补齐任务开始前等待条件满足：App 在前台、不在熔断冷却、不在网络异常暂停期、
+     * 后台补齐任务开始前等待条件满足：App 在前台（或补齐评论的前台服务在跑）、不在熔断冷却、不在网络异常暂停期、
      * （开了「仅 WiFi 下载」时）连着 WiFi。等待期间把原因写到 [backfillHoldReason] 供界面显示。
      *
      * @return true = 条件已满足，可以开始；false = 等待期间补齐被暂停 / 关闭，这个任务作废
@@ -422,7 +431,8 @@ class CommentArchiveQueue private constructor(context: Context) {
         while (true) {
             val cooldown = circuitBreaker.remainingCooldownMs()
             val suspended = backfillSuspendUntilElapsed - SystemClock.elapsedRealtime()
-            val foreground = App.isForeground()
+            // App 在前台，或者补齐评论的前台服务（常驻通知）在跑：都算可以继续
+            val foreground = App.isForeground() || CommentBackfillService.isRunning
             val wifiOk = !prefs.isWifiOnly() || isConnectedWifi()
             val cancelled = synchronized(lock) { task.backfillGen != backfillCancelGeneration }
             val ready = cooldown <= 0L && suspended <= 0L && foreground && wifiOk
