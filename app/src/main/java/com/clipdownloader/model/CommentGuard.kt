@@ -38,6 +38,25 @@ object CommentGuard {
     const val BACKFILL_WORK_GAP_MIN_MS = 20_000L
     const val BACKFILL_WORK_GAP_MAX_MS = 40_000L
 
+    // ---- 后台补齐「快档」节奏（毫秒）：仍然串行、一次一个请求、随机间隔，只是等得短一些。
+    //      稳档有 894 次请求零风控的长跑数据；快档是否同样安全以实测为准，没测干净不默认开启 ----
+
+    const val BACKFILL_FAST_PAGE_DELAY_MIN_MS = 1000L
+    const val BACKFILL_FAST_PAGE_DELAY_MAX_MS = 2000L
+    const val BACKFILL_FAST_REPLY_DELAY_MIN_MS = 700L
+    const val BACKFILL_FAST_REPLY_DELAY_MAX_MS = 1400L
+    const val BACKFILL_FAST_WORK_GAP_MIN_MS = 6_000L
+    const val BACKFILL_FAST_WORK_GAP_MAX_MS = 12_000L
+
+    // ---- 并行（实验性，默认关闭）：只有后台补齐任务可以两路同时跑，用户手动触发的任务永远独占。
+    //      每一路各自保持自己的请求节奏，另外跨线程的任意两次请求之间至少隔一道最小间隔 ----
+
+    /** 最多几路并行 */
+    const val MAX_PARALLEL = 2
+
+    /** 并行时跨线程任意两次请求之间的最小间隔 */
+    const val PARALLEL_MIN_REQUEST_GAP_MS = 800L
+
     /**
      * 后台补齐遇到网络异常（断网 / 超时 / DNS 失败）后暂停多久再试——不算风控，也不记作品失败。
      * 先等 30 秒；连续失败逐次翻倍（30 秒 → 1 分钟 → 2 分钟 → … 最长 10 分钟），成功一次就回到 30 秒。
@@ -65,8 +84,10 @@ object CommentGuard {
     enum class Pace {
         /** 单作品下载后立即归档、手动拉取 */
         NORMAL,
-        /** 后台补齐全部作品：更慢，作品之间停得更久 */
-        BACKFILL
+        /** 后台补齐全部作品（稳档，默认）：更慢，作品之间停得更久 */
+        BACKFILL,
+        /** 后台补齐的快档：仍然串行、随机间隔，只是等得短。是否同样安全以实测为准 */
+        BACKFILL_FAST
     }
 
     /** 区间随机抖动延迟，保证 min <= 结果 <= max */
@@ -93,18 +114,21 @@ object CommentGuard {
     fun pageDelayMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
         Pace.NORMAL -> jitterMs(PAGE_DELAY_MIN_MS, PAGE_DELAY_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_PAGE_DELAY_MIN_MS, BACKFILL_PAGE_DELAY_MAX_MS, random)
+        Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_PAGE_DELAY_MIN_MS, BACKFILL_FAST_PAGE_DELAY_MAX_MS, random)
     }
 
     /** 楼中楼回复请求之间的间隔 */
     fun replyDelayMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
         Pace.NORMAL -> jitterMs(REPLY_DELAY_MIN_MS, REPLY_DELAY_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_REPLY_DELAY_MIN_MS, BACKFILL_REPLY_DELAY_MAX_MS, random)
+        Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_REPLY_DELAY_MIN_MS, BACKFILL_FAST_REPLY_DELAY_MAX_MS, random)
     }
 
     /** 队列里两个作品之间的间隔 */
     fun workGapMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
         Pace.NORMAL -> jitterMs(WORK_GAP_MIN_MS, WORK_GAP_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_WORK_GAP_MIN_MS, BACKFILL_WORK_GAP_MAX_MS, random)
+        Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_WORK_GAP_MIN_MS, BACKFILL_FAST_WORK_GAP_MAX_MS, random)
     }
 
     /** 「不限制」的取值：主评、展开楼数、每楼回复数都不设上限，抖音给多少存多少 */

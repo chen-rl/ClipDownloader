@@ -121,9 +121,12 @@ class DouyinCommentFetcher {
         onProgress: ((String) -> Unit)? = null,
         /** 每次向评论接口发出请求时回调（队列用它记下「上次请求时刻」，重启后也要隔够间隔） */
         onRequestSent: (() -> Unit)? = null,
-        maxReplyRequestsThisSession: Int = Int.MAX_VALUE
+        maxReplyRequestsThisSession: Int = Int.MAX_VALUE,
+        /** 多路并行时，这次任务的每个请求发出前，与「任意一次请求」至少隔这么久（0 = 不限） */
+        minRequestGapMs: Long = 0L
     ): FetchResult = withContext(Dispatchers.IO) {
         this@DouyinCommentFetcher.onRequestSent = onRequestSent
+        this@DouyinCommentFetcher.minRequestGapMs = minRequestGapMs
         val cleanId = awemeId.trim()
         if (cleanId.isBlank()) {
             return@withContext FetchResult(null, error = "缺少抖音作品 ID，无法拉取评论")
@@ -181,6 +184,7 @@ class DouyinCommentFetcher {
                     "rcFT" to ""
                 )
                 val signed = signer.signProtectedQuery(pairs, uifid).query
+                awaitRequestSlot()
                 val res = getJson(COMMENT_LIST_API + "?" + signed, cleanId, cookie, uifid)
                 val code = res.code
                 val json = res.json
@@ -486,6 +490,7 @@ class DouyinCommentFetcher {
                 "cut_version" to "1"
             )
             val signed = signer.signProtectedQuery(pairs, uifid).query
+            awaitRequestSlot()
             val res = getJson(COMMENT_REPLY_V2_API + "?" + signed, awemeId, cookie, uifid)
             requests++
             val code = res.code
@@ -750,6 +755,24 @@ class DouyinCommentFetcher {
 
     /** 每次向评论接口发出请求时回调（队列用来记「上次请求时刻」） */
     @Volatile private var onRequestSent: (() -> Unit)? = null
+
+    /** 多路并行时跨线程请求的最小间隔（毫秒），0 = 不限 */
+    @Volatile private var minRequestGapMs = 0L
+    private val requestSlotLock = Any()
+    private var nextRequestAtElapsed = 0L
+
+    /** 多路并行时给请求排个队：任意两次请求（跨线程）之间至少隔 [minRequestGapMs]，避免两路同时打出去 */
+    private suspend fun awaitRequestSlot() {
+        val gap = minRequestGapMs
+        if (gap <= 0L) return
+        val wait = synchronized(requestSlotLock) {
+            val now = SystemClock.elapsedRealtime()
+            val at = maxOf(now, nextRequestAtElapsed)
+            nextRequestAtElapsed = at + gap
+            at - now
+        }
+        if (wait > 0L) delay(wait)
+    }
 
     /** 上一次请求发出的时刻（elapsedRealtime 毫秒），只用来在日志里体现请求间隔 */
     @Volatile private var lastRequestAt = 0L

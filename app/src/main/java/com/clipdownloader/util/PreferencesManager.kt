@@ -84,6 +84,20 @@ class PreferencesManager(context: Context) {
         prefs.edit().putBoolean("comment_backfill_paused", paused).apply()
     }
 
+    /** 后台补齐用快档（仍然串行，只是请求间隔和作品间停顿更短）；默认稳档 */
+    fun isCommentBackfillFast(): Boolean = prefs.getBoolean("comment_backfill_fast", false)
+
+    fun setCommentBackfillFast(fast: Boolean) {
+        prefs.edit().putBoolean("comment_backfill_fast", fast).apply()
+    }
+
+    /** 后台补齐同时几路并行（1 = 串行，默认；最多 [CommentGuard.MAX_PARALLEL]）。实验性选项 */
+    fun getCommentBackfillParallel(): Int = prefs.getInt("comment_backfill_parallel", 1)
+
+    fun setCommentBackfillParallel(parallel: Int) {
+        prefs.edit().putInt("comment_backfill_parallel", parallel.coerceIn(1, CommentGuard.MAX_PARALLEL)).apply()
+    }
+
     /** 某个作品后台补齐连续没有进展的次数（到 [com.clipdownloader.model.CommentBackfillPlan.MAX_ATTEMPTS] 就不再自动补） */
     fun getCommentFailCount(workToken: String): Int = prefs.getInt("comment_fail_$workToken", 0)
 

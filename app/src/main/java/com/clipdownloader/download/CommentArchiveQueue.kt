@@ -89,9 +89,20 @@ class CommentArchiveQueue private constructor(context: Context) {
 
     private val lock = Any()
     private val pending = ArrayDeque<Task>()
-    private var activeTask: Task? = null
-    private var activeProgress: String = ""
-    private var workerRunning = false
+
+    /** 一个正在跑的任务及其进度文案（每个工作线程最多持有一个） */
+    private class Running(val task: Task) {
+        @Volatile var progress: String = ""
+    }
+
+    /** 所有正在跑的任务 */
+    private val running = ArrayList<Running>()
+
+    /** 最近开始的那个任务：状态文案看它 */
+    @Volatile private var latestRunning: Running? = null
+
+    /** 活着的工作线程数（最多 [parallelism] 个） */
+    private var workerCount = 0
 
     /** 后台补齐因网络异常暂停到的时刻（elapsedRealtime 毫秒） */
     @Volatile private var backfillSuspendUntilElapsed = 0L
@@ -135,7 +146,7 @@ class CommentArchiveQueue private constructor(context: Context) {
             return msg
         }
         synchronized(lock) {
-            if (activeTask?.workToken == task.workToken || activeTask?.awemeId == task.awemeId) {
+            if (running.any { it.task.workToken == task.workToken || it.task.awemeId == task.awemeId }) {
                 return "正在拉取该作品评论"
             }
             val dupIdx = pending.indexOfFirst { it.workToken == task.workToken || it.awemeId == task.awemeId }
@@ -164,10 +175,7 @@ class CommentArchiveQueue private constructor(context: Context) {
                 // 刚下载完的自动归档、切到「评论」页的自动补拉：都排在后台补齐任务前面
                 pending.addFirst(task)
             }
-            if (!workerRunning) {
-                workerRunning = true
-                startWorkerLocked()
-            }
+            while (workerCount < parallelism()) startWorkerLocked()
             // 叫醒正在等待的后台补齐任务，让它发现自己该让路
             if (!task.isBackfill) wakeSignal.tryEmit(Unit)
         }
@@ -203,31 +211,43 @@ class CommentArchiveQueue private constructor(context: Context) {
 
     /** 后台补齐当前的状态文案（界面显示用）；空串 = 没有在等什么 */
     fun backfillStatusText(): String {
-        val task = synchronized(lock) { activeTask }
+        val r = latestRunning ?: return ""
         return when {
-            task == null -> ""
             backfillHoldReason.isNotBlank() -> backfillHoldReason
-            task.isBackfill -> synchronized(lock) { activeProgress }
+            r.task.isBackfill -> r.progress
             else -> ""
         }
     }
 
     /** 是否有后台补齐任务正在跑（不是在等待条件） */
     fun isBackfillTaskRunning(): Boolean =
-        backfillHoldReason.isBlank() && synchronized(lock) { activeTask?.isBackfill == true }
+        backfillHoldReason.isBlank() && synchronized(lock) { running.any { it.task.isBackfill } }
 
     /** 叫醒正在等待的后台补齐任务，让它立刻重新看一眼条件是否满足（比如常驻通知的服务起来了） */
     fun wakeBackfill() {
         wakeSignal.tryEmit(Unit)
     }
 
+    /** 任务结束（或让路 / 作废）：从「正在跑」里拿掉，并叫醒在等的其它工作线程 */
+    private fun releaseSlot(run: Running) {
+        synchronized(lock) { running.remove(run) }
+        wakeSignal.tryEmit(Unit)
+    }
+
+    /** 这个任务用的节奏：后台补齐按「稳 / 快」设置，其余都是常规节奏 */
+    private fun paceOf(task: Task): CommentGuard.Pace = when {
+        !task.isBackfill -> CommentGuard.Pace.NORMAL
+        prefs.isCommentBackfillFast() -> CommentGuard.Pace.BACKFILL_FAST
+        else -> CommentGuard.Pace.BACKFILL
+    }
+
     /** 查询指定作品当前是否正在拉取或排队中 */
     fun stateOf(workToken: String): WorkState {
         synchronized(lock) {
-            if (activeTask?.workToken == workToken) {
+            running.firstOrNull { it.task.workToken == workToken }?.let {
                 return WorkState(
                     active = true,
-                    progress = activeProgress.ifBlank { "正在拉取抖音评论…" }
+                    progress = it.progress.ifBlank { "正在拉取抖音评论…" }
                 )
             }
             val idx = pending.indexOfFirst { it.workToken == workToken }
@@ -258,28 +278,35 @@ class CommentArchiveQueue private constructor(context: Context) {
         completionListeners.remove(listener)
     }
 
+    /** 同时最多几个工作线程：用户任务永远独占，只有后台补齐任务可以并行（默认 1 = 串行） */
+    private fun parallelism(): Int = prefs.getCommentBackfillParallel().coerceIn(1, CommentGuard.MAX_PARALLEL)
+
     private fun startWorkerLocked() {
+        workerCount++
         workerScope.launch {
             var completedCount = 0
             while (true) {
-                val task = synchronized(lock) {
+                // 1) 取下一个任务。并行时：用户任务必须独占（有任务在跑就先等）；
+                //    后台补齐任务不跟用户任务同时跑（有用户任务在跑或排着队就让路）
+                var slot: Running? = null
+                val idle = synchronized(lock) {
                     val next = pending.removeFirstOrNull()
-                    if (next == null) {
-                        activeTask = null
-                        activeProgress = ""
-                        workerRunning = false
-                        null
-                    } else {
-                        activeTask = next
-                        activeProgress = when {
-                            next.isBackfill -> "后台补齐评论…"
-                            next.isAuto -> "后台正在自动保存评论…"
-                            else -> "正在拉取抖音评论…"
+                    when {
+                        next == null -> {
+                            workerCount--
+                            true
                         }
-                        next
+                        running.isNotEmpty() && (!next.isBackfill || running.any { !it.task.isBackfill }) -> {
+                            pending.addFirst(next)
+                            false
+                        }
+                        else -> {
+                            slot = Running(next).also { running.add(it); latestRunning = it }
+                            false
+                        }
                     }
                 }
-                if (task == null) {
+                if (idle) {
                     notifyStateChanged()
                     try {
                         onIdle?.invoke()
@@ -288,12 +315,26 @@ class CommentArchiveQueue private constructor(context: Context) {
                     }
                     break
                 }
+                val run = slot
+                if (run == null) {
+                    // 得等正在跑的那个结束（它结束时会发信号）；最多 2 秒复查一次
+                    withTimeoutOrNull(2000L) { wakeSignal.first() }
+                    continue
+                }
+                val task = run.task
+                run.progress = when {
+                    task.isBackfill -> "后台补齐评论…"
+                    task.isAuto -> "后台正在自动保存评论…"
+                    else -> "正在拉取抖音评论…"
+                }
 
                 // 后台补齐：只在 App 前台、不在冷却 / 网络暂停期、（开了仅 WiFi 时）连着 WiFi 才进行。
                 // 等待期间被暂停 / 关闭 → 作废；来了用户任务 → 排回队尾让路；作品目录已删 → 跳过
                 if (task.isBackfill) {
                     val cancelled = !awaitBackfillReady(task)
-                    val yieldToUser = !cancelled && synchronized(lock) { pending.any { !it.isBackfill } }
+                    val yieldToUser = !cancelled && synchronized(lock) {
+                        pending.any { !it.isBackfill } || running.any { !it.task.isBackfill }
+                    }
                     val dirGone = !cancelled && !yieldToUser && !task.workDir.isDirectory
                     if (cancelled || yieldToUser || dirGone) {
                         LogFile.d(
@@ -302,20 +343,17 @@ class CommentArchiveQueue private constructor(context: Context) {
                                 "（已取消=$cancelled，给用户任务让路=$yieldToUser，作品目录不在=$dirGone）"
                         )
                         synchronized(lock) {
-                            activeTask = null
-                            activeProgress = ""
+                            running.remove(run)
                             if (yieldToUser) pending.addLast(task)
                         }
+                        wakeSignal.tryEmit(Unit)
                         continue
                     }
                 }
                 if (task.isAuto && circuitBreaker.isInCooldown()) {
                     val dropped = cancelPendingAuto()
                     LogFile.w(TAG, "熔断生效，放弃 aweme=${task.awemeId} 及后续 $dropped 个自动抓评任务")
-                    synchronized(lock) {
-                        activeTask = null
-                        activeProgress = ""
-                    }
+                    releaseSlot(run)
                     notifyStateChanged()
                     continue
                 }
@@ -324,7 +362,7 @@ class CommentArchiveQueue private constructor(context: Context) {
                 // 进程被杀掉重启之后同样要隔够
                 run {
                     val backfill = task.isBackfill
-                    val gap = CommentGuard.workGapMs(if (backfill) CommentGuard.Pace.BACKFILL else CommentGuard.Pace.NORMAL)
+                    val gap = CommentGuard.workGapMs(paceOf(task))
                     val lastAt = prefs.getCommentLastRequestAt()
                     val wait = CommentGuard.waitBeforeNextWork(
                         gapMs = gap,
@@ -332,9 +370,7 @@ class CommentArchiveQueue private constructor(context: Context) {
                         previousTaskInProcess = completedCount > 0
                     )
                     if (wait > 0L) {
-                        synchronized(lock) {
-                            activeProgress = if (backfill) "后台补齐评论：防风控间隔等待中…" else "防风控间隔等待中…"
-                        }
+                        run.progress = if (backfill) "后台补齐评论：防风控间隔等待中…" else "防风控间隔等待中…"
                         notifyStateChanged()
                         delay(wait)
                     }
@@ -342,7 +378,7 @@ class CommentArchiveQueue private constructor(context: Context) {
 
                 notifyStateChanged()
                 val limit = prefs.getCommentLimit()
-                val pace = if (task.isBackfill) CommentGuard.Pace.BACKFILL else CommentGuard.Pace.NORMAL
+                val pace = paceOf(task)
                 val prefix = when {
                     task.isBackfill -> "后台补齐评论："
                     task.isAuto -> "自动保存评论："
@@ -367,10 +403,10 @@ class CommentArchiveQueue private constructor(context: Context) {
                         maxReplyRequestsThisSession = if (task.isBackfill) {
                             CommentGuard.BACKFILL_REPLY_REQUESTS_PER_SESSION
                         } else Int.MAX_VALUE,
+                        // 多路并行时，跨线程的任意两次请求之间至少隔这么久（串行时不限）
+                        minRequestGapMs = if (parallelism() > 1) CommentGuard.PARALLEL_MIN_REQUEST_GAP_MS else 0L,
                         onProgress = { msg ->
-                            synchronized(lock) {
-                                if (activeTask?.workToken == task.workToken) activeProgress = prefix + msg
-                            }
+                            run.progress = prefix + msg
                             notifyStateChanged()
                         }
                     )
@@ -399,10 +435,7 @@ class CommentArchiveQueue private constructor(context: Context) {
                 // 只补回复的一轮额度用完提前收尾也算做完）
                 val completed = res.archive != null && res.completed
                 completedCount++
-                synchronized(lock) {
-                    activeTask = null
-                    activeProgress = ""
-                }
+                releaseSlot(run)
                 notifyStateChanged()
                 notifyCompleted(
                     CompletionEvent(
