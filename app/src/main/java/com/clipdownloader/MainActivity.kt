@@ -2113,7 +2113,7 @@ class MainActivity : AppCompatActivity() {
             val rep = com.clipdownloader.model.CommentGuard.maxRepliesPerThread(lim)
             val threads = com.clipdownloader.model.CommentGuard.maxReplyThreads(lim)
             s.tvCommentLimit.text = if (lim == com.clipdownloader.model.CommentGuard.LIMIT_ALL) {
-                "全部：抖音给多少存多少（实测一个作品的主评最多给到 500 多条，每个楼的回复都翻到底）"
+                "全部：抖音给多少存多少（实测一个作品的主评最多给到 700 多条，每个楼的回复都翻到底）"
             } else {
                 "${lim} 条主评（最多展 ${threads} 楼 · 每楼 ${rep} 条回复）"
             }
