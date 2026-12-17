@@ -57,18 +57,30 @@ class DouyinCommentFetcher {
         /** true 表示请求过程中触发了风控熔断（队列应立刻停止后续后台自动任务并进入冷却） */
         val riskTripped: Boolean = false,
         /** true 表示请求过程中遇到网络异常（断网 / 超时）——不是风控，也不该算作品失败 */
-        val networkError: Boolean = false
+        val networkError: Boolean = false,
+        /**
+         * 这次任务把它负责的部分正常做完了（没被风控 / 网络异常打断）。
+         * 后台补齐的「只补回复」一轮有请求额度，额度用完提前收尾也算做完——剩下的下一轮接着补
+         */
+        val completed: Boolean = true
     )
 
     /** 单个楼层的二级回复抓取结果 */
     private class ReplyFetch(
         val replies: List<WorkComments.CommentReply>,
+        /** 这次一共发了几次请求 */
+        val requests: Int = 0,
         /** 请求失败而中断（风控 / 网络异常 / 接口报错） */
         val cutShort: Boolean = false,
         /** 中断是因为触发了风控熔断 */
         val tripped: Boolean = false,
         /** 中断是因为网络异常 */
-        val networkError: Boolean = false
+        val networkError: Boolean = false,
+        /**
+         * 失败原因只是接口返回了报错的 JSON（HTTP 200、能解析、status 非 0），不是 403 / 429 / 空体 / 断网：
+         * 多半是这条评论本身的问题（比如已被删），可以跳过它接着拉别的楼层
+         */
+        val skipThread: Boolean = false
     )
 
     /** 一次 HTTP 请求的结果；[networkError] = 抛了网络异常（断网 / 超时），此时 [code] 为 -1 */
@@ -83,13 +95,15 @@ class DouyinCommentFetcher {
     /**
      * 拉取指定抖音作品的评论、二级回复与配图，合并已有档案并落盘为 `comments.json` + `comments.txt`。
      *
-     * @param maxComments 一级评论上限（如 50 / 100 / 300 / 1000）
-     * @param maxRepliesPerComment 单条有回复的楼层最多拉取多少条二级回复
-     * @param maxReplyThreads 单个作品最多展开多少个有回复楼层（按置顶→点赞高挑选，控爆款请求量）
+     * @param maxComments 一级评论上限（[CommentGuard.LIMIT_ALL] = 不限，抖音给多少存多少）
+     * @param maxRepliesPerComment 单条有回复的楼层最多拉取多少条二级回复（[CommentGuard.LIMIT_ALL] = 翻到底为止）
+     * @param maxReplyThreads 单个作品最多展开多少个有回复楼层（按置顶→点赞高挑选；[CommentGuard.LIMIT_ALL] = 全部展开）
      * @param activity 可选前台 Activity（缺少 cookie 或游客态 403 时用 WebView 刷新；为空时尝试 [App.currentActivity]）
      * @param circuitBreaker 可选全局熔断器；连续收到风控信号时立即中止翻页并触发冷却
      * @param phase 抓哪些：一次抓全 / 只抓主评 / 只补回复（后台补齐分两步走）
      * @param pace 请求节奏：常规，或后台补齐用的更慢节奏
+     * @param maxReplyRequestsThisSession 这一轮最多发多少次回复请求：后台补齐给评论多的作品分轮补时用，
+     *        额度用完就先落盘，剩下的下一轮接着补；默认不限
      */
     suspend fun fetchAndSave(
         awemeId: String,
@@ -97,7 +111,7 @@ class DouyinCommentFetcher {
         workDir: File,
         workTitle: String = "",
         workAuthor: String = "",
-        maxComments: Int = 100,
+        maxComments: Int = CommentGuard.LIMIT_ALL,
         maxRepliesPerComment: Int = defaultRepliesLimit(maxComments),
         maxReplyThreads: Int = CommentGuard.maxReplyThreads(maxComments),
         activity: Activity? = null,
@@ -106,7 +120,8 @@ class DouyinCommentFetcher {
         pace: CommentGuard.Pace = CommentGuard.Pace.NORMAL,
         onProgress: ((String) -> Unit)? = null,
         /** 每次向评论接口发出请求时回调（队列用它记下「上次请求时刻」，重启后也要隔够间隔） */
-        onRequestSent: (() -> Unit)? = null
+        onRequestSent: (() -> Unit)? = null,
+        maxReplyRequestsThisSession: Int = Int.MAX_VALUE
     ): FetchResult = withContext(Dispatchers.IO) {
         this@DouyinCommentFetcher.onRequestSent = onRequestSent
         val cleanId = awemeId.trim()
@@ -128,21 +143,33 @@ class DouyinCommentFetcher {
             var riskTripped = false
             var networkError = false
 
-            // 1) 拉取一级评论（分页 + 随机抖动 + 风控熔断）。只补回复时跳过，主评沿用已有档案
+            // 1) 拉取一级评论（分页 + 随机抖动 + 风控熔断）：一直翻到接口说「没有更多」为止，
+            //    用户设了上限就到上限为止。只补回复时跳过，主评沿用已有档案
             val rawComments = mutableListOf<JSONObject>()
             val seenCids = HashSet<String>()
             var cursor = 0L
             var totalCount = 0
-            var truncated = mode == Phase.REPLIES && existing?.truncated == true
+            var truncated = false
             var mainComplete = true
             var page = 1
+            val mainCap = if (maxComments == CommentGuard.LIMIT_ALL) Int.MAX_VALUE else maxComments
+            val totalText = if (mainCap == Int.MAX_VALUE) "…" else "/$mainCap…"
 
-            while (mode != Phase.REPLIES && page <= MAX_COMMENT_PAGES && rawComments.size < maxComments) {
-                onProgress?.invoke("正在拉取评论 ${rawComments.size}/$maxComments…")
+            while (mode != Phase.REPLIES) {
+                if (rawComments.size >= mainCap) {
+                    truncated = true // 到了用户设的上限
+                    break
+                }
+                if (page > CommentGuard.MAX_MAIN_PAGES) {
+                    // 安全上限：接口一直说「还有更多」也不接着翻了
+                    truncated = true
+                    break
+                }
+                onProgress?.invoke("正在拉取评论 ${rawComments.size}$totalText")
                 val uifid = uifidOf(cookie) ?: run {
                     return@withContext FetchResult(null, error = "抖音网页身份缺少 uifid，请重新尝试")
                 }
-                val count = minOf(20, maxComments - rawComments.size).coerceAtLeast(1)
+                val count = minOf(20, mainCap - rawComments.size).coerceAtLeast(1)
                 val pairs = basePairs(uifid) + listOf(
                     "aweme_id" to cleanId,
                     "cursor" to cursor.toString(),
@@ -221,7 +248,7 @@ class DouyinCommentFetcher {
                 val hasMore = json.optInt("has_more", 0) == 1
                 val nextCursor = json.optLong("cursor", -1L)
                 if (!hasMore) break
-                if (rawComments.size >= maxComments) {
+                if (rawComments.size >= mainCap) {
                     truncated = true
                     break
                 }
@@ -235,12 +262,16 @@ class DouyinCommentFetcher {
                 delay(CommentGuard.pageDelayMs(pace))
             }
 
-            // 2) 楼中楼回复：挑「有回复的楼层」，按置顶 → 点赞高展开前 N 个。
-            //    只补回复时主评来自已有档案，已经有回复的楼层（上次补到一半）跳过，接着补剩下的
+            // 2) 楼中楼回复：每个「有回复的楼层」都展开，按置顶 → 点赞高依次拉，每个楼层翻到底为止
+            //    （用户设了上限时只展开前 N 个、每楼最多 M 条）。只补回复时主评来自已有档案，
+            //    已经翻到底的楼层（repliesDone）跳过，接着补剩下的
             val repliesByParent = HashMap<String, List<WorkComments.CommentReply>>()
+            // 这一轮处理完的楼层（拉到底的、接口报错跳过的都算）：它们 repliesDone = true，下一轮不再碰
+            val doneThreadIds = HashSet<String>()
             var repliesPending = false
+            var replyRequests = 0
             val replyCandidates = existing?.takeIf { mode == Phase.REPLIES }?.comments?.mapIndexedNotNull { idx, c ->
-                if (c.id.isBlank() || c.replyTotal <= 0 || c.replies.isNotEmpty()) null
+                if (c.id.isBlank() || c.replyTotal <= 0 || c.repliesDone) null
                 else CommentGuard.ReplyCandidate(c.id, c.isPinned, c.likeCount, c.replyTotal, idx)
             } ?: rawComments.mapIndexedNotNull { idx, obj ->
                 val cid = obj.optString("cid")
@@ -254,9 +285,12 @@ class DouyinCommentFetcher {
                     orderIndex = idx
                 )
             }
-            // 只补回复但没有楼层可补、档案也没标「待补」：什么都不用做
-            if (mode == Phase.REPLIES && replyCandidates.isEmpty() && existing?.repliesPending != true) {
-                return@withContext FetchResult(existing)
+            // 只补回复但没有楼层可补：什么都不用做（顺带把档案上残留的「回复待补」标记清掉）
+            if (mode == Phase.REPLIES && replyCandidates.isEmpty()) {
+                val done = if (existing?.repliesPending == true) {
+                    existing.copy(repliesPending = false).also { WorkComments.save(workDir, it) }
+                } else existing
+                return@withContext FetchResult(done)
             }
             when {
                 // 只抓主评：回复留给后台补齐
@@ -267,31 +301,56 @@ class DouyinCommentFetcher {
                     val selectedIds = CommentGuard.selectReplyThreads(replyCandidates, maxReplyThreads)
                     if (selectedIds.size < replyCandidates.size) truncated = true
                     val uifid = uifidOf(cookie)
-                    if (uifid != null && selectedIds.isNotEmpty()) {
-                        for ((idx, cid) in selectedIds.withIndex()) {
-                            // 楼层之间隔开；紧接着主评翻页的第一个楼层也隔开（只补回复的第一个请求前面已经有作品间隔）
-                            if (idx > 0 || mode != Phase.REPLIES) {
-                                delay(CommentGuard.replyDelayMs(pace))
-                            }
-                            onProgress?.invoke("正在拉取回复 ${idx + 1}/${selectedIds.size}…")
-                            val rf = fetchReplies(
-                                signer, cleanId, cid, maxRepliesPerComment, cookie, uifid, loggedIn, circuitBreaker, pace
+                        ?: return@withContext FetchResult(null, error = "抖音网页身份缺少 uifid，请重新尝试")
+                    var idx = 0
+                    while (idx < selectedIds.size) {
+                        // 这一轮的回复请求额度用完：先落盘，剩下的下一轮接着补
+                        if (replyRequests >= maxReplyRequestsThisSession) {
+                            LogFile.d(
+                                TAG,
+                                "这一轮回复请求额度用完（$replyRequests 次），" +
+                                    "剩余 ${selectedIds.size - idx} 个楼层下一轮再补 aweme=$cleanId"
                             )
-                            if (rf.networkError) networkError = true
-                            if (rf.tripped) riskTripped = true
-                            if (rf.replies.isNotEmpty()) repliesByParent[cid] = rf.replies
-                            if (rf.cutShort) {
-                                truncated = true
-                                // 后面还有楼层没展开：标记「回复待补」，后台补齐接着补
-                                repliesPending = idx + 1 < selectedIds.size
-                                LogFile.w(
-                                    TAG,
-                                    "拉取二级回复中断（风控=$riskTripped 网络=$networkError），" +
-                                        "保留已抓数据 aweme=$cleanId，剩余 ${selectedIds.size - idx - 1} 个楼层待补"
-                                )
-                                break
-                            }
+                            break
                         }
+                        // 楼层之间隔开；紧接着主评翻页的第一个楼层也隔开（只补回复的第一个请求前面已经有作品间隔）
+                        if (idx > 0 || mode != Phase.REPLIES) {
+                            delay(CommentGuard.replyDelayMs(pace))
+                        }
+                        val cid = selectedIds[idx]
+                        onProgress?.invoke("正在拉取回复 ${idx + 1}/${selectedIds.size}…")
+                        val rf = fetchReplies(
+                            signer, cleanId, cid, maxRepliesPerComment, cookie, uifid, loggedIn, circuitBreaker, pace
+                        )
+                        replyRequests += rf.requests
+                        if (rf.networkError) networkError = true
+                        if (rf.tripped) riskTripped = true
+                        if (rf.replies.isNotEmpty()) repliesByParent[cid] = rf.replies
+                        if (rf.cutShort) {
+                            if (rf.skipThread) {
+                                // 单个楼层报错（多半是这条评论本身的问题，比如已被删）：跳过它接着拉别的楼层；
+                                // 要真是限流，连续两次就会触发熔断，由熔断停下来
+                                LogFile.w(TAG, "楼层回复接口报错，跳过该楼层 cid=$cid aweme=$cleanId")
+                                doneThreadIds.add(cid)
+                                idx++
+                                continue
+                            }
+                            truncated = true
+                            // 后面还有楼层没展开：标记「回复待补」，后台补齐接着补
+                            repliesPending = doneThreadIds.size < selectedIds.size
+                            LogFile.w(
+                                TAG,
+                                "拉取二级回复中断（风控=$riskTripped 网络=$networkError），" +
+                                    "保留已抓数据 aweme=$cleanId，剩余 ${selectedIds.size - doneThreadIds.size} 个楼层待补"
+                            )
+                            break
+                        }
+                        doneThreadIds.add(cid)
+                        idx++
+                    }
+                    // 正常收尾（全部翻完，或这一轮额度用完）：还有楼层没翻到底就留给下一轮
+                    if (!riskTripped && !networkError) {
+                        repliesPending = doneThreadIds.size < replyCandidates.size
                     }
                 }
             }
@@ -319,14 +378,15 @@ class DouyinCommentFetcher {
             }
 
             val parsedComments = if (mode == Phase.REPLIES) {
-                // 只补回复：主评（文案、配图、已抓过的回复）原样沿用，只给这次展开的楼层挂上回复
+                // 只补回复：主评（文案、配图、已抓过的回复）原样沿用，只给这一轮展开的楼层挂上回复、
+                // 标记「已翻到底」（已有的旧回复在 merge 时按 ID 合并回来）
                 existing!!.comments.map { c ->
-                    val reps = repliesByParent[c.id] ?: return@map c
-                    c.copy(
-                        replyTotal = maxOf(c.replyTotal, reps.size),
-                        replies = reps.map { r ->
+                    if (c.id !in doneThreadIds) c
+                    else c.copy(
+                        replies = repliesByParent[c.id].orEmpty().map { r ->
                             if (r.media.isEmpty()) r else r.copy(media = downloadCommentMedia(r.id, r.media))
-                        }
+                        },
+                        repliesDone = true
                     )
                 }
             } else {
@@ -338,7 +398,7 @@ class DouyinCommentFetcher {
                         if (r.media.isEmpty()) r
                         else r.copy(media = downloadCommentMedia(r.id, r.media))
                     }
-                    parseComment(obj, savedMedia, replies)
+                    parseComment(obj, savedMedia, replies, repliesDone = cid in doneThreadIds)
                 }
             }
 
@@ -362,6 +422,8 @@ class DouyinCommentFetcher {
                     truncated = truncated,
                     comments = parsedComments,
                     mainPending = !mainComplete,
+                    mainDone = mainComplete,
+                    mainLimit = maxComments,
                     repliesPending = repliesPending
                 )
             }
@@ -373,15 +435,21 @@ class DouyinCommentFetcher {
             LogFile.d(
                 TAG,
                 "评论已保存 aweme=$cleanId：主评 ${merged.comments.size} 条，含回复共 ${merged.savedItemCount()} 条，" +
-                    "本次配图 $downloadedImages 张（平台总计 ${merged.totalCount}；主评待补=${merged.mainPending}，" +
-                    "回复待补=$repliesPending，熔断=$riskTripped，网络异常=$networkError）"
+                    "本轮处理 ${doneThreadIds.size} 个楼层 / ${replyRequests} 次回复请求，本次配图 $downloadedImages 张" +
+                    "（平台总计 ${merged.totalCount}；主评待补=${merged.mainPending}，" +
+                    "还有 ${merged.pendingReplyThreads()} 个楼层的回复没翻到底，熔断=$riskTripped，网络异常=$networkError）"
             )
+            // 这次任务负责的部分是否正常做完：主评阶段看主评有没有翻到底；
+            // 只补回复的一轮正常收尾就算做完（额度用完提前收尾也算，剩下的下一轮接着补）
+            val completed = !riskTripped && !networkError &&
+                (mode == Phase.REPLIES || mainComplete)
             FetchResult(
                 archive = merged,
                 downloadedImages = downloadedImages,
                 error = if (riskTripped && circuitBreaker != null) circuitBreaker.cooldownSummary() else "",
                 riskTripped = riskTripped,
-                networkError = networkError
+                networkError = networkError,
+                completed = completed
             )
         } catch (e: Exception) {
             LogFile.e(TAG, "抓取抖音评论异常 aweme=$cleanId", e)
@@ -405,7 +473,8 @@ class DouyinCommentFetcher {
         val seen = HashSet<String>()
         var cursor = 0L
         var page = 1
-        while (out.size < maxReplies && page <= MAX_REPLY_PAGES) {
+        var requests = 0
+        while (out.size < maxReplies && page <= CommentGuard.MAX_REPLY_PAGES) {
             val count = minOf(20, maxReplies - out.size).coerceAtLeast(1)
             val pairs = basePairs(uifid) + listOf(
                 "item_id" to awemeId,
@@ -418,6 +487,7 @@ class DouyinCommentFetcher {
             )
             val signed = signer.signProtectedQuery(pairs, uifid).query
             val res = getJson(COMMENT_REPLY_V2_API + "?" + signed, awemeId, cookie, uifid)
+            requests++
             val code = res.code
             val json = res.json
             val status = json?.optInt("status_code", -1) ?: -1
@@ -435,7 +505,14 @@ class DouyinCommentFetcher {
                         tripped = true
                     }
                 }
-                return ReplyFetch(out, cutShort = true, tripped = tripped, networkError = res.networkError)
+                return ReplyFetch(
+                    out,
+                    requests = requests,
+                    cutShort = true,
+                    tripped = tripped,
+                    networkError = res.networkError,
+                    skipThread = code == 200 && json != null && status != 0 && !tripped && !res.networkError
+                )
             }
             circuitBreaker?.recordSuccess()
             val arr = json.optJSONArray("comments") ?: break
@@ -455,13 +532,14 @@ class DouyinCommentFetcher {
             page++
             delay(CommentGuard.replyDelayMs(pace))
         }
-        return ReplyFetch(out)
+        return ReplyFetch(out, requests = requests)
     }
 
     private fun parseComment(
         obj: JSONObject,
         media: List<WorkComments.CommentMedia>,
-        replies: List<WorkComments.CommentReply>
+        replies: List<WorkComments.CommentReply>,
+        repliesDone: Boolean
     ): WorkComments.Comment {
         val user = obj.optJSONObject("user")
         return WorkComments.Comment(
@@ -477,6 +555,8 @@ class DouyinCommentFetcher {
             likeCount = obj.optLong("digg_count", 0L),
             createTimeMs = PublishTime.toMillis(obj.optLong("create_time", 0L)),
             replyTotal = obj.optInt("reply_comment_total", replies.size),
+            // 这一轮展开过这个楼层 → 已翻到底；本来就没人回复的楼层也当作已翻到底
+            repliesDone = repliesDone || obj.optInt("reply_comment_total", 0) <= 0,
             media = media,
             replies = replies
         )
@@ -737,8 +817,6 @@ class DouyinCommentFetcher {
         private const val TAG = "DouyinCommentFetcher"
         private const val COMMENT_LIST_API = "https://www.douyin.com/aweme/v1/web/comment/list/"
         private const val COMMENT_REPLY_V2_API = "https://www.douyin.com/aweme/v2/web/comment/list/reply/"
-        private const val MAX_COMMENT_PAGES = 60
-        private const val MAX_REPLY_PAGES = 10
         private const val MAX_MEDIA_BYTES = 15L * 1024 * 1024
 
         /** 根据一级评论上限给出合适的单楼二级回复上限 */

@@ -13,11 +13,16 @@ class CommentBackfillPlanTest {
         token: String,
         hasArchive: Boolean = false,
         mainPending: Boolean = false,
+        // 默认：有档案就算主评翻到底过（旧版本的档案要显式写 mainDone = false）
+        mainDone: Boolean = hasArchive,
+        mainLimit: Int = CommentGuard.LIMIT_ALL,
         repliesPending: Boolean = false,
         failCount: Int = 0,
         publish: Long = 0L,
         platform: Platform = Platform.DOUYIN
-    ) = CommentBackfillPlan.Item(token, platform, hasArchive, mainPending, repliesPending, failCount, publish)
+    ) = CommentBackfillPlan.Item(
+        token, platform, hasArchive, mainPending, mainDone, mainLimit, repliesPending, failCount, publish
+    )
 
     @Test
     fun plan_mainCommentsFirst_repliesOnlyAfterMainBacklogIsEmpty() {
@@ -70,6 +75,41 @@ class CommentBackfillPlanTest {
         )
         assertTrue(later.mainTokens.isEmpty())
         assertEquals(listOf("replies", "partial"), later.replyTokens)
+    }
+
+    @Test
+    fun plan_oldArchivesWithoutMainDoneAreToppedUpBeforeReplies() {
+        // 旧版本存的档案没有「主评已翻到底」的标记：先把主评重新翻一遍，排在回复阶段之前
+        val old = CommentBackfillPlan.plan(
+            listOf(
+                item("old", hasArchive = true, mainDone = false, repliesPending = true, publish = 5L),
+                item("new", hasArchive = true, repliesPending = true, publish = 9L)
+            )
+        )
+        assertEquals(listOf("old"), old.mainTokens)
+        assertTrue(old.replyTokens.isEmpty())
+
+        // 主评补过之后：两个都进入回复阶段，同样按发布时间新 → 旧
+        val after = CommentBackfillPlan.plan(
+            listOf(
+                item("old", hasArchive = true, repliesPending = true, publish = 5L),
+                item("new", hasArchive = true, repliesPending = true, publish = 9L)
+            )
+        )
+        assertTrue(after.mainTokens.isEmpty())
+        assertEquals(listOf("new", "old"), after.replyTokens)
+    }
+
+    @Test
+    fun plan_raisingTheLimitRefetchesMainCommentsOfArchivesFetchedUnderASmallerCap() {
+        val capped = listOf(item("capped", hasArchive = true, mainLimit = 100, publish = 1L))
+        val unlimited = listOf(item("full", hasArchive = true, mainLimit = CommentGuard.LIMIT_ALL, publish = 1L))
+
+        // 上限没变：不用动。上限从 100 调到 300：要再翻一遍
+        assertTrue(CommentBackfillPlan.plan(capped, currentLimit = 100).isEmpty)
+        assertEquals(listOf("capped"), CommentBackfillPlan.plan(capped, currentLimit = 300).mainTokens)
+        // 按「不限」抓过的档案：不管上限调到多少都不用再翻（不限已经是全部）
+        assertTrue(CommentBackfillPlan.plan(unlimited, currentLimit = 1000).isEmpty)
     }
 
     @Test

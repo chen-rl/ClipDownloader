@@ -1042,7 +1042,7 @@
                             android:id="@+id/tv_comment_backfill"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="下载完成后，所有还没评论的作品自动在后台排队慢速补齐（只在 App 打开时进行）"
+                            android:text="下载完成后，所有还没评论的作品自动排队慢速补齐（只在 App 打开时进行）"
                             android:textSize="12sp"
                             android:textColor="?attr/colorOnSurfaceVariant"
                             android:layout_marginTop="2dp" />

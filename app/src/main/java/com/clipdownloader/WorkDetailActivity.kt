@@ -326,11 +326,14 @@ class WorkDetailActivity : AppCompatActivity() {
                     if (archive.totalCount > 0) append("（平台共 ${WorkComments.formatCount(archive.totalCount.toLong())}）")
                     if (mediaCnt > 0) append(" · 配图 $mediaCnt 张")
                     if (timeText.isNotBlank()) append(" · 更新于 $timeText")
-                    // 被打断 / 只抓了主评的部分由后台补齐接着补
-                    if (archive.mainPending || archive.repliesPending) {
+                    // 被打断 / 还没翻到底的部分由后台补齐接着补
+                    val threadsLeft = archive.pendingReplyThreads()
+                    if (archive.mainPending || archive.repliesPending || threadsLeft > 0) {
                         val waiting = listOfNotNull(
                             if (archive.mainPending) "主评还没抓完" else null,
-                            if (archive.repliesPending) "楼中楼回复还没抓" else null
+                            if (archive.repliesPending || threadsLeft > 0) {
+                                if (threadsLeft > 0) "还有 $threadsLeft 个楼层的回复没抓" else "楼中楼回复还没抓"
+                            } else null
                         ).joinToString("、")
                         append("\n$waiting，后台会慢慢补齐（点「更新评论」可立即拉）")
                     }

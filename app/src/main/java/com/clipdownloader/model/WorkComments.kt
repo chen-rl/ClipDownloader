@@ -67,6 +67,8 @@ object WorkComments {
         val createTimeMs: Long = 0L,
         /** 平台标称的回复总数（可能大于实际已拉取的 [replies] 数） */
         val replyTotal: Int = 0,
+        /** 这条评论下的回复已经翻到底（或到了用户设的上限）；false = 还没展开过，或没翻完 */
+        val repliesDone: Boolean = false,
         val media: List<CommentMedia> = emptyList(),
         val replies: List<CommentReply> = emptyList()
     )
@@ -87,6 +89,11 @@ object WorkComments {
         val comments: List<Comment> = emptyList(),
         /** 主评没抓完（被风控或网络异常打断），后台补齐会接着补 */
         val mainPending: Boolean = false,
+        /** 主评列表已经翻到底（接口说没有更多了）。旧版本存的档案没有这个标记，会被当作需要再翻一遍 */
+        val mainDone: Boolean = false,
+        /** 抓主评时用的上限（[com.clipdownloader.model.CommentGuard.LIMIT_ALL] = 不限）：
+         *  后来把上限调大了，按小上限抓过的档案要再翻一遍补到新范围 */
+        val mainLimit: Int = CommentGuard.LIMIT_ALL,
         /** 只抓了主评，楼中楼回复留给后台慢速补齐 */
         val repliesPending: Boolean = false
     ) {
@@ -99,6 +106,9 @@ object WorkComments {
                 c.media.count { it.localPath.isNotBlank() } +
                     c.replies.sumOf { r -> r.media.count { it.localPath.isNotBlank() } }
             }
+
+        /** 还没翻到底的「有回复的楼层」数：后台补齐按它判断回复补没补完 */
+        fun pendingReplyThreads(): Int = comments.count { it.replyTotal > 0 && !it.repliesDone }
     }
 
     /** 供作品库卡片列表快速读取的轻量摘要 */
@@ -213,6 +223,8 @@ object WorkComments {
             comments = mergedList,
             // 「待补」标记以本次抓取的结果为准：本次抓完了就不再等后台补齐
             mainPending = cleanNew.mainPending,
+            mainDone = cleanNew.mainDone,
+            mainLimit = cleanNew.mainLimit,
             repliesPending = cleanNew.repliesPending
         )
     }
@@ -240,7 +252,9 @@ object WorkComments {
             createTimeMs = if (incoming.createTimeMs > 0) incoming.createTimeMs else old.createTimeMs,
             replyTotal = maxOf(incoming.replyTotal, old.replyTotal, replies.size),
             media = mergeMedia(old.media, incoming.media),
-            replies = replies
+            replies = replies,
+            // 这次重新展开过这个楼层 → 以这次为准；这次没碰回复（只抓了主评）→ 沿用原来的「已翻到底」
+            repliesDone = incoming.repliesDone || (old.repliesDone && incoming.replies.isEmpty())
         )
     }
 
@@ -322,7 +336,7 @@ object WorkComments {
         if (archive.totalCount > 0) append("（平台共 ${archive.totalCount} 条）")
         if (archive.truncated) append(" [已按上限截断]")
         if (archive.mainPending) append(" [主评待补齐]")
-        if (archive.repliesPending) append(" [回复待补齐]")
+        if (archive.repliesPending || archive.pendingReplyThreads() > 0) append(" [回复待补齐]")
         appendLine()
         if (fetched.isNotBlank()) appendLine("抓取时间：$fetched")
         appendLine("========================================")

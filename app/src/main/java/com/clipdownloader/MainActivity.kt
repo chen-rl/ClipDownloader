@@ -2071,23 +2071,31 @@ class MainActivity : AppCompatActivity() {
             val lim = prefs.getCommentLimit()
             val rep = com.clipdownloader.model.CommentGuard.maxRepliesPerThread(lim)
             val threads = com.clipdownloader.model.CommentGuard.maxReplyThreads(lim)
-            s.tvCommentLimit.text = "${lim} 条主评（最多展 ${threads} 楼 · 每楼 ${rep} 条回复）"
+            s.tvCommentLimit.text = if (lim == com.clipdownloader.model.CommentGuard.LIMIT_ALL) {
+                "全部：抖音给多少存多少（实测一个作品的主评最多给到 500 多条，每个楼的回复都翻到底）"
+            } else {
+                "${lim} 条主评（最多展 ${threads} 楼 · 每楼 ${rep} 条回复）"
+            }
         }
         refreshCommentLimitSummary()
         s.layoutCommentLimit.setOnClickListener {
-            val options = intArrayOf(50, 100, 300, 1000)
+            val all = com.clipdownloader.model.CommentGuard.LIMIT_ALL
+            val options = intArrayOf(all, 50, 100, 300, 1000)
             val labels = arrayOf(
-                "50 条主评（最多展 15 楼 · 每楼 20 条回复 · 最稳）",
-                "100 条主评（最多展 25 楼 · 每楼 20 条回复 · 推荐）",
+                "全部（抖音给多少存多少 · 推荐）",
+                "50 条主评（最多展 15 楼 · 每楼 20 条回复）",
+                "100 条主评（最多展 25 楼 · 每楼 20 条回复）",
                 "300 条主评（最多展 40 楼 · 每楼 30 条回复）",
-                "1000 条主评（最多展 60 楼 · 每楼 50 条回复 · 耗时较长）"
+                "1000 条主评（最多展 60 楼 · 每楼 50 条回复）"
             )
-            val cur = options.indexOf(prefs.getCommentLimit()).let { if (it >= 0) it else 1 }
+            val cur = options.indexOf(prefs.getCommentLimit()).let { if (it >= 0) it else 0 }
             android.app.AlertDialog.Builder(this)
                 .setTitle("单作品评论抓取上限")
                 .setSingleChoiceItems(labels, cur) { dialog, which ->
                     prefs.setCommentLimit(options[which])
                     refreshCommentLimitSummary()
+                    // 上限变了：已经存过评论的作品由后台补齐自动补到新的范围
+                    commentBackfill?.refresh()
                     dialog.dismiss()
                 }
                 .setNegativeButton("取消", null)

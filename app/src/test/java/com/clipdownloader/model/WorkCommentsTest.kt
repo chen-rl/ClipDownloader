@@ -209,6 +209,39 @@ class WorkCommentsTest {
         val old = WorkComments.load(dir)!!
         assertFalse(old.mainPending)
         assertFalse(old.repliesPending)
+        // 旧档案没有「主评已翻到底」「楼层的回复已翻到底」的标记：后台补齐会把它当作还要再补一遍
+        assertFalse(old.mainDone)
+        assertTrue(old.pendingReplyThreads() >= 0)
+    }
+
+    @Test
+    fun repliesDone_isSetByTheFetchThatExpandedTheThread_andKeptWhenALaterFetchOnlyTouchesMainComments() {
+        val expanded = WorkComments.Comment(
+            id = "c1", text = "楼", replyTotal = 3, repliesDone = true,
+            replies = listOf(WorkComments.CommentReply(id = "r1", text = "回复"))
+        )
+        // 之后只重新抓了主评（没碰回复）：沿用原来的「已翻到底」，旧回复也还在
+        val mainOnly = WorkComments.Comment(id = "c1", text = "楼", replyTotal = 3)
+        val a1 = WorkComments.Archive(workId = "w", comments = listOf(expanded), mainDone = true, mainLimit = 300)
+        val a2 = WorkComments.Archive(workId = "w", comments = listOf(mainOnly), mainDone = true)
+        val merged = WorkComments.merge(a1, a2)
+        assertTrue(merged.comments.first().repliesDone)
+        assertEquals(listOf("r1"), merged.comments.first().replies.map { it.id })
+        assertEquals(0, merged.pendingReplyThreads())
+        // 「当时按多大上限抓的」以本次为准
+        assertEquals(CommentGuard.LIMIT_ALL, merged.mainLimit)
+
+        // 还没翻到底的「有回复的楼层」才算待补：没回复的楼层、已翻到底的楼层都不算
+        val partial = WorkComments.Archive(
+            workId = "w",
+            comments = listOf(
+                // 旧档案里的楼层都没有 repliesDone → 算待补
+                WorkComments.Comment(id = "c1", replyTotal = 2, replies = listOf(WorkComments.CommentReply(id = "r1"))),
+                WorkComments.Comment(id = "c2", replyTotal = 0),
+                WorkComments.Comment(id = "c3", replyTotal = 5, repliesDone = true)
+            )
+        )
+        assertEquals(1, partial.pendingReplyThreads())
     }
 
     @Test

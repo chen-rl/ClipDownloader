@@ -86,6 +86,18 @@ class CommentGuardTest {
     }
 
     @Test
+    fun limits_unlimitedWhenSetToAll() {
+        assertEquals(Int.MAX_VALUE, CommentGuard.maxReplyThreads(CommentGuard.LIMIT_ALL))
+        assertEquals(Int.MAX_VALUE, CommentGuard.maxRepliesPerThread(CommentGuard.LIMIT_ALL))
+        // 选了具体条数时仍有配套的楼层 / 回复上限
+        assertEquals(25, CommentGuard.maxReplyThreads(100))
+        assertEquals(20, CommentGuard.maxRepliesPerThread(100))
+        // 不限时不裁掉任何楼层
+        val many = (1..300).map { CommentGuard.ReplyCandidate("c$it", false, it.toLong(), 1, it) }
+        assertEquals(300, CommentGuard.selectReplyThreads(many, CommentGuard.maxReplyThreads(CommentGuard.LIMIT_ALL)).size)
+    }
+
+    @Test
     fun isRiskResponse_identifiesHttpAndEmptyBodySignals() {
         assertTrue(CommentGuard.isRiskResponse(403, hasValidJson = false, statusCode = -1))
         assertTrue(CommentGuard.isRiskResponse(429, hasValidJson = false, statusCode = -1))

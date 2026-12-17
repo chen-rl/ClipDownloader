@@ -2,6 +2,7 @@ package com.clipdownloader.util
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.clipdownloader.model.CommentGuard
 
 class PreferencesManager(context: Context) {
 
@@ -35,11 +36,31 @@ class PreferencesManager(context: Context) {
         prefs.edit().putBoolean("save_comments", enabled).apply()
     }
 
-    /** 单个作品一级评论抓取上限（50 / 100 / 300 / 1000，默认 100） */
-    fun getCommentLimit(): Int = prefs.getInt("comment_limit", 100).coerceIn(20, 2000)
+    /**
+     * 单个作品评论抓取上限：[com.clipdownloader.model.CommentGuard.LIMIT_ALL]（0）= 全部，抖音给多少存多少（默认）；
+     * 也可以选 50 / 100 / 300 / 1000 条主评（配套的展开楼数、每楼回复数见 [com.clipdownloader.model.CommentGuard]）。
+     *
+     * 旧版本的默认值是 100 条。从旧版本升上来时，如果还是 100（没改过，或者当时选的就是 100），
+     * 第一次读取时迁移成「全部」；想要 100 的可以在设置里再选回去。
+     */
+    fun getCommentLimit(): Int {
+        if (!prefs.getBoolean("comment_limit_migrated", false)) {
+            val legacyIsDefault = prefs.contains("comment_limit") &&
+                runCatching { prefs.getInt("comment_limit", 0) == 100 }.getOrDefault(false)
+            prefs.edit()
+                .putBoolean("comment_limit_migrated", true)
+                .apply()
+            if (legacyIsDefault) prefs.edit().putInt("comment_limit", CommentGuard.LIMIT_ALL).apply()
+        }
+        val v = prefs.getInt("comment_limit", CommentGuard.LIMIT_ALL)
+        return if (v == CommentGuard.LIMIT_ALL) CommentGuard.LIMIT_ALL else v.coerceIn(20, 2000)
+    }
 
     fun setCommentLimit(limit: Int) {
-        prefs.edit().putInt("comment_limit", limit.coerceIn(20, 2000)).apply()
+        prefs.edit()
+            .putInt("comment_limit", if (limit == CommentGuard.LIMIT_ALL) 0 else limit.coerceIn(20, 2000))
+            .putBoolean("comment_limit_migrated", true)
+            .apply()
     }
 
     /**

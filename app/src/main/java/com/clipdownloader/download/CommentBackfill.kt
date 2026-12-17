@@ -7,6 +7,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.clipdownloader.model.CommentBackfillPlan
+import com.clipdownloader.model.CommentGuard
 import com.clipdownloader.model.LibraryWorks
 import com.clipdownloader.model.Platform
 import com.clipdownloader.model.WorkComments
@@ -189,13 +190,17 @@ class CommentBackfill private constructor(context: Context) {
                     platform = w.platform,
                     hasArchive = archive != null,
                     mainPending = archive?.mainPending == true,
-                    repliesPending = archive?.repliesPending == true,
+                    mainDone = archive?.mainDone == true,
+                    mainLimit = archive?.mainLimit ?: CommentGuard.LIMIT_ALL,
+                    // 档案上标了「回复待补」，或者还有楼层的回复没翻到底（旧版本的档案都属于后者）
+                    repliesPending = archive != null &&
+                        (archive.repliesPending || archive.pendingReplyThreads() > 0),
                     failCount = prefs.getCommentFailCount(w.token),
                     publishTimeMs = w.publishTimeMs
                 )
             )
         }
-        val plan = CommentBackfillPlan.plan(items)
+        val plan = CommentBackfillPlan.plan(items, currentLimit = prefs.getCommentLimit())
         val skipped = items.count { it.failCount >= CommentBackfillPlan.MAX_ATTEMPTS }
         val paused = prefs.isCommentBackfillPaused()
         publish(Progress(plan.mainTokens.size, plan.replyTokens.size, skipped, unlinked, paused))

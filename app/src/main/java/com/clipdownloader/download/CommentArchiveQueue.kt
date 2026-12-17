@@ -354,6 +354,10 @@ class CommentArchiveQueue private constructor(context: Context) {
                         activity = task.activityRef?.get(),
                         circuitBreaker = circuitBreaker,
                         onRequestSent = { prefs.setCommentLastRequestAt(System.currentTimeMillis()) },
+                        // 后台补齐只补回复的一轮有额度：评论多的作品分几轮补，不长时间占着队列
+                        maxReplyRequestsThisSession = if (task.isBackfill) {
+                            CommentGuard.BACKFILL_REPLY_REQUESTS_PER_SESSION
+                        } else Int.MAX_VALUE,
                         onProgress = { msg ->
                             synchronized(lock) {
                                 if (activeTask?.workToken == task.workToken) activeProgress = prefix + msg
@@ -382,13 +386,9 @@ class CommentArchiveQueue private constructor(context: Context) {
                     LogFile.w(TAG, "触发抖音评论风控熔断，已取消后续 $dropped 个自动抓评任务")
                 }
 
-                // 这个任务负责的阶段是否抓完（被打断的会留着「待补」标记）
-                val a = res.archive
-                val completed = a != null && when (task.phase) {
-                    DouyinCommentFetcher.Phase.MAIN -> !a.mainPending
-                    DouyinCommentFetcher.Phase.REPLIES -> !a.repliesPending
-                    DouyinCommentFetcher.Phase.FULL -> !a.mainPending && !a.repliesPending
-                }
+                // 这个任务负责的部分是否正常做完（抓取器判定：被打断的会留着「待补」标记，
+                // 只补回复的一轮额度用完提前收尾也算做完）
+                val completed = res.archive != null && res.completed
                 completedCount++
                 synchronized(lock) {
                     activeTask = null

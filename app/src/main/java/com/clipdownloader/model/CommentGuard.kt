@@ -107,16 +107,41 @@ object CommentGuard {
         Pace.BACKFILL -> jitterMs(BACKFILL_WORK_GAP_MIN_MS, BACKFILL_WORK_GAP_MAX_MS, random)
     }
 
-    /** 根据主评上限给出每个作品最多展开多少个「有回复的楼层」，防止爆款单作品发出上百次 reply 请求 */
+    /** 「不限制」的取值：主评、展开楼数、每楼回复数都不设上限，抖音给多少存多少 */
+    const val LIMIT_ALL: Int = 0
+
+    /**
+     * 安全上限（不是给用户调的，只是防止接口异常时无限翻页）：
+     * 实测抖音主评列表一个作品最多给到 500 多条（平台显示的总数里绝大部分是回复），
+     * 一个楼的回复按 20 条一页，100 页足够翻到底。
+     */
+    const val MAX_MAIN_PAGES = 300
+    const val MAX_REPLY_PAGES = 100
+
+    /**
+     * 后台补齐一次会话的额度：一个作品分几轮补完，不让一个评论多的作品长时间占着队列。
+     * 会话额度用完时已抓的数据照常落盘，剩下的下一轮接着补。
+     */
+    const val BACKFILL_MAIN_PAGES_PER_SESSION = 60
+    const val BACKFILL_REPLY_REQUESTS_PER_SESSION = 120
+
+    /**
+     * 根据主评上限给出每个作品最多展开多少个「有回复的楼层」，防止爆款单作品发出上百次 reply 请求；
+     * [maxComments] 为 [LIMIT_ALL] 时每个有回复的楼层都展开。
+     */
     fun maxReplyThreads(maxComments: Int): Int = when {
+        maxComments == LIMIT_ALL -> Int.MAX_VALUE
         maxComments >= 1000 -> 60
         maxComments >= 300 -> 40
         maxComments >= 100 -> 25
         else -> 15
     }
 
-    /** 单条有回复的楼层最多拉取多少条二级回复 */
+    /**
+     * 单条有回复的楼层最多拉取多少条二级回复；[maxComments] 为 [LIMIT_ALL] 时翻到底为止
+     */
     fun maxRepliesPerThread(maxComments: Int): Int = when {
+        maxComments == LIMIT_ALL -> Int.MAX_VALUE
         maxComments >= 1000 -> 50
         maxComments >= 300 -> 30
         else -> 20
