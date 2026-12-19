@@ -150,8 +150,11 @@ class DouyinCommentFetcher {
             var networkError = false
 
             // 1) 拉取一级评论（分页 + 随机抖动 + 风控熔断）：一直翻到接口说「没有更多」为止，
-            //    用户设了上限就到上限为止。只补回复时跳过，主评沿用已有档案
-            val rawComments = mutableListOf<JSONObject>()
+            //    用户设了上限就到上限为止。只补回复时跳过，主评沿用已有档案。
+            //    每抓完一页就当场转成内部数据、丢掉原始响应：一个上万条评论的作品有几百页，
+            //    把原始响应全留在内存里会把 App 撑爆
+            val parsedComments = ArrayList<WorkComments.Comment>()
+            val mainCandidates = ArrayList<CommentGuard.ReplyCandidate>()
             val seenCids = HashSet<String>()
             var cursor = 0L
             var totalCount = 0
@@ -171,8 +174,25 @@ class DouyinCommentFetcher {
             var cursorStalls = 0
             var stopReason = ""
 
+            // 评论配图下载：主评的配图在翻页时就下载，回复的配图在挂回复时下载
+            val mDir = WorkComments.mediaDir(workDir)
+            var downloadedImages = 0
+            var mediaIdx = 0
+            fun downloadCommentMedia(cid: String, mediaList: List<WorkComments.CommentMedia>): List<WorkComments.CommentMedia> {
+                if (mediaList.isEmpty()) return emptyList()
+                return mediaList.mapIndexed { idx, m ->
+                    mediaIdx++
+                    onProgress?.invoke("正在下载评论配图（第 $mediaIdx 张）…")
+                    val rel = downloadMediaFile(mDir, cid, idx, m)
+                    if (rel != null) {
+                        downloadedImages++
+                        m.copy(localPath = rel)
+                    } else m
+                }
+            }
+
             while (mode != Phase.REPLIES) {
-                if (rawComments.size >= mainCap) {
+                if (parsedComments.size >= mainCap) {
                     truncated = true // 到了用户设的上限
                     stopReason = "到了用户设的上限"
                     break
@@ -183,11 +203,11 @@ class DouyinCommentFetcher {
                     stopReason = "到了安全上限（${CommentGuard.MAX_MAIN_PAGES} 页）"
                     break
                 }
-                onProgress?.invoke("正在拉取评论 ${rawComments.size}$totalText")
+                onProgress?.invoke("正在拉取评论 ${parsedComments.size}$totalText")
                 val uifid = uifidOf(cookie) ?: run {
                     return@withContext FetchResult(null, error = "抖音网页身份缺少 uifid，请重新尝试")
                 }
-                val count = minOf(20, mainCap - rawComments.size).coerceAtLeast(1)
+                val count = minOf(20, mainCap - parsedComments.size).coerceAtLeast(1)
                 val pairs = basePairs(uifid) + listOf(
                     "aweme_id" to cleanId,
                     "cursor" to cursor.toString(),
@@ -236,7 +256,7 @@ class DouyinCommentFetcher {
                     // 被打断：已抓到的评论照常落盘并标记「主评待补」，后台补齐会接着补
                     mainComplete = false
                     truncated = true
-                    if (rawComments.isEmpty()) {
+                    if (parsedComments.isEmpty()) {
                         val msg = when {
                             riskTripped && circuitBreaker != null -> circuitBreaker.cooldownSummary()
                             res.networkError -> "网络不可用，暂时无法拉取评论"
@@ -282,10 +302,22 @@ class DouyinCommentFetcher {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val cid = obj.optString("cid")
-                    if (cid.isNotBlank() && seenCids.add(cid)) {
-                        rawComments.add(obj)
-                        added++
+                    if (cid.isBlank() || !seenCids.add(cid)) continue
+                    // 当场转成内部数据（顺手下载这条评论的配图），不保留原始响应
+                    parsedComments += parseComment(
+                        obj, downloadCommentMedia(cid, extractMedia(obj)), emptyList(), repliesDone = false
+                    )
+                    val rt = obj.optInt("reply_comment_total", 0)
+                    if (rt > 0) {
+                        mainCandidates += CommentGuard.ReplyCandidate(
+                            id = cid,
+                            isPinned = obj.optInt("stick_position", 0) > 0,
+                            likeCount = obj.optLong("digg_count", 0L),
+                            replyTotal = rt,
+                            orderIndex = parsedComments.lastIndex
+                        )
                     }
+                    added++
                 }
                 val hasMore = json.optInt("has_more", 0) == 1
                 val nextCursor = json.optLong("cursor", -1L)
@@ -293,7 +325,7 @@ class DouyinCommentFetcher {
                     stopReason = "接口说没有更多了"
                     break
                 }
-                if (rawComments.size >= mainCap) {
+                if (parsedComments.size >= mainCap) {
                     truncated = true
                     stopReason = "到了用户设的上限"
                     break
@@ -326,7 +358,7 @@ class DouyinCommentFetcher {
                 // 诊断：列表是在哪一页、因为什么停下的
                 LogFile.d(
                     TAG,
-                    "主评列表结束 aweme=$cleanId：到第 $page 页为止共 ${rawComments.size} 条；停止原因=$stopReason；" +
+                    "主评列表结束 aweme=$cleanId：到第 $page 页为止共 ${parsedComments.size} 条；停止原因=$stopReason；" +
                         "最后一页 has_more=$lastHasMore、返回 $lastPageSize 条；截断=$truncated；空壳重试 $emptyShellRetries 次"
                 )
             }
@@ -339,21 +371,15 @@ class DouyinCommentFetcher {
             val doneThreadIds = HashSet<String>()
             var repliesPending = false
             var replyRequests = 0
-            val replyCandidates = existing?.takeIf { mode == Phase.REPLIES }?.comments?.mapIndexedNotNull { idx, c ->
-                if (c.id.isBlank() || c.replyTotal <= 0 || c.repliesDone) null
-                else CommentGuard.ReplyCandidate(c.id, c.isPinned, c.likeCount, c.replyTotal, idx)
-            } ?: rawComments.mapIndexedNotNull { idx, obj ->
-                val cid = obj.optString("cid")
-                val rt = obj.optInt("reply_comment_total", 0)
-                if (cid.isBlank() || rt <= 0) null
-                else CommentGuard.ReplyCandidate(
-                    id = cid,
-                    isPinned = obj.optInt("stick_position", 0) > 0,
-                    likeCount = obj.optLong("digg_count", 0L),
-                    replyTotal = rt,
-                    orderIndex = idx
-                )
-            }
+            val replyCandidates: List<CommentGuard.ReplyCandidate> =
+                if (mode == Phase.REPLIES) {
+                    existing!!.comments.mapIndexedNotNull { idx, c ->
+                        if (c.id.isBlank() || c.replyTotal <= 0 || c.repliesDone) null
+                        else CommentGuard.ReplyCandidate(c.id, c.isPinned, c.likeCount, c.replyTotal, idx)
+                    }
+                } else {
+                    mainCandidates
+                }
             // 只补回复但没有楼层可补：什么都不用做（顺带把档案上残留的「回复待补」标记清掉）
             if (mode == Phase.REPLIES && replyCandidates.isEmpty()) {
                 val done = if (existing?.repliesPending == true) {
@@ -424,50 +450,29 @@ class DouyinCommentFetcher {
                 }
             }
 
-            // 3) 转换成领域模型 + 收集评论与回复配图并下载到 comments_media/
-            val mDir = WorkComments.mediaDir(workDir)
-            var downloadedImages = 0
-            val totalMediaEstimate = (if (mode == Phase.REPLIES) 0 else rawComments.sumOf { countMedia(it) }) +
-                repliesByParent.values.sumOf { list -> list.sumOf { it.media.size } }
-            var mediaIdx = 0
-
-            fun downloadCommentMedia(cid: String, mediaList: List<WorkComments.CommentMedia>): List<WorkComments.CommentMedia> {
-                if (mediaList.isEmpty()) return emptyList()
-                return mediaList.mapIndexed { idx, m ->
-                    mediaIdx++
-                    if (totalMediaEstimate > 0) {
-                        onProgress?.invoke("正在下载评论配图 $mediaIdx/$totalMediaEstimate…")
-                    }
-                    val rel = downloadMediaFile(mDir, cid, idx, m)
-                    if (rel != null) {
-                        downloadedImages++
-                        m.copy(localPath = rel)
-                    } else m
-                }
+            // 3) 给这一轮展开的楼层挂上回复（回复的配图也下载到 comments_media/）。
+            //    主评在翻页时就已经转好、配图也已下载，这里不用再碰原始响应
+            fun List<WorkComments.CommentReply>.withMedia(): List<WorkComments.CommentReply> = map { r ->
+                if (r.media.isEmpty()) r else r.copy(media = downloadCommentMedia(r.id, r.media))
             }
-
-            val parsedComments = if (mode == Phase.REPLIES) {
+            val parsedAll: List<WorkComments.Comment> = if (mode == Phase.REPLIES) {
                 // 只补回复：主评（文案、配图、已抓过的回复）原样沿用，只给这一轮展开的楼层挂上回复、
                 // 标记「已翻到底」（已有的旧回复在 merge 时按 ID 合并回来）
                 existing!!.comments.map { c ->
-                    if (c.id !in doneThreadIds) c
-                    else c.copy(
-                        replies = repliesByParent[c.id].orEmpty().map { r ->
-                            if (r.media.isEmpty()) r else r.copy(media = downloadCommentMedia(r.id, r.media))
-                        },
-                        repliesDone = true
-                    )
+                    if (c.id !in doneThreadIds) c else c.copy(replies = repliesByParent[c.id].orEmpty().withMedia(), repliesDone = true)
                 }
             } else {
-                rawComments.map { obj ->
-                    val cid = obj.optString("cid")
-                    val rawMedia = extractMedia(obj)
-                    val savedMedia = downloadCommentMedia(cid, rawMedia)
-                    val replies = repliesByParent[cid].orEmpty().map { r ->
-                        if (r.media.isEmpty()) r
-                        else r.copy(media = downloadCommentMedia(r.id, r.media))
+                parsedComments.map { c ->
+                    val reps = repliesByParent[c.id]
+                    if (c.id in doneThreadIds) {
+                        c.copy(
+                            replyTotal = maxOf(c.replyTotal, reps.orEmpty().size),
+                            replies = reps.orEmpty().withMedia(),
+                            repliesDone = true
+                        )
+                    } else {
+                        c.copy(repliesDone = c.replyTotal <= 0)
                     }
-                    parseComment(obj, savedMedia, replies, repliesDone = cid in doneThreadIds)
                 }
             }
 
@@ -487,9 +492,9 @@ class DouyinCommentFetcher {
                     workTitle = workTitle,
                     workAuthor = workAuthor,
                     fetchedAt = System.currentTimeMillis(),
-                    totalCount = maxOf(totalCount, parsedComments.size + parsedComments.sumOf { it.replies.size }),
+                    totalCount = maxOf(totalCount, parsedAll.size + parsedAll.sumOf { it.replies.size }),
                     truncated = truncated,
-                    comments = parsedComments,
+                    comments = parsedAll,
                     mainPending = !mainComplete,
                     mainDone = mainComplete,
                     mainLimit = maxComments,
@@ -520,6 +525,10 @@ class DouyinCommentFetcher {
                 networkError = networkError,
                 completed = completed
             )
+        } catch (e: OutOfMemoryError) {
+            // 内存不够装下这个作品的全部评论：按失败处理（原来的档案还在），不能让整个 App 崩溃
+            LogFile.e(TAG, "内存不足，保存不了 aweme=$cleanId 的评论", e)
+            FetchResult(null, error = "内存不足：这个作品的评论太多，本机内存装不下")
         } catch (e: Exception) {
             LogFile.e(TAG, "抓取抖音评论异常 aweme=$cleanId", e)
             FetchResult(null, error = "抓取评论异常：${e.javaClass.simpleName}")
@@ -683,12 +692,6 @@ class DouyinCommentFetcher {
             if (l.optInt("type", -1) == 20 || l.optString("text").contains("作者赞过")) return true
         }
         return false
-    }
-
-    private fun countMedia(obj: JSONObject): Int {
-        val imgs = obj.optJSONArray("image_list")?.length() ?: 0
-        val stk = if (obj.optJSONObject("sticker") != null) 1 else 0
-        return imgs + stk
     }
 
     /** 提取评论或回复附带的所有图片（origin_url 优先）与贴纸表情（animate_url 优先） */

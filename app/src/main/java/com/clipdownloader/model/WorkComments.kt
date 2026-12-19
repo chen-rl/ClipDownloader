@@ -1,7 +1,9 @@
 package com.clipdownloader.model
 
 import com.google.gson.GsonBuilder
+import com.google.gson.stream.JsonReader
 import java.io.File
+import java.io.FileReader
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -144,13 +146,21 @@ object WorkComments {
         return if (f.exists() && f.isFile) f else null
     }
 
-    /** 从作品目录读取 `comments.json`，不存在或损坏返回 null */
+    /**
+     * 从作品目录读取 `comments.json`，不存在或损坏返回 null。
+     * 流式读取：一个上万条评论的档案有十几 MB，不先把整个文件读成字符串。
+     * 内存不够装下整个档案时抛 OutOfMemoryError，由调用方处理（不当成「没有档案」）。
+     */
     fun load(workDir: File): Archive? {
         val file = jsonFile(workDir)
         if (!file.exists() || !file.isFile) return null
         return try {
-            val raw = prettyGson.fromJson(file.readText(Charsets.UTF_8), Archive::class.java) ?: return null
-            sanitizeArchive(raw)
+            FileReader(file).use { reader ->
+                // 必须显式给出类型：直接传 Archive::class.java 时 Kotlin 会把泛型推断成 Void，读出来永远失败
+                val archiveType: java.lang.reflect.Type = Archive::class.java
+                val raw: Archive = prettyGson.fromJson(JsonReader(reader), archiveType) ?: return null
+                sanitizeArchive(raw)
+            }
         } catch (_: Exception) {
             null
         }
@@ -191,10 +201,11 @@ object WorkComments {
     /** 同时落盘 `comments.json`（结构化数据）与 `comments.txt`（电脑/手机记事本直接可读），外加一份摘要 */
     fun save(workDir: File, archive: Archive) {
         if (!workDir.exists()) workDir.mkdirs()
-        writeAtomic(jsonFile(workDir), prettyGson.toJson(archive))
-        writeAtomic(txtFile(workDir), formatText(archive))
+        // 都是流式写：不先在内存里拼出十几 MB 的大字符串（那样大作品会把内存撑爆）
+        writeAtomic(jsonFile(workDir)) { w -> prettyGson.toJson(archive, w) }
+        writeAtomic(txtFile(workDir)) { w -> w.writeText(archive) }
         // 摘要最后写：它比 comments.json 新，才被认为有效
-        writeAtomic(summaryFile(workDir), plainGson.toJson(summaryOf(archive)))
+        writeAtomic(summaryFile(workDir)) { w -> w.write(plainGson.toJson(summaryOf(archive))) }
     }
 
     /** 删除整个作品时联动清理评论档案与评论配图目录 */
@@ -222,9 +233,11 @@ object WorkComments {
      * - 同一条评论更新点赞数、置顶、作者赞过、文案与回复列表，并保留之前已下载好的本地配图路径。
      */
     fun merge(old: Archive?, incoming: Archive): Archive {
-        if (old == null) return sanitizeArchive(incoming)
-        val cleanOld = sanitizeArchive(old)
-        val cleanNew = sanitizeArchive(incoming)
+        // 不再各拷贝一份做兜底：[load] 读出来时已经整理过，抓取器新建的对象也不含 null。
+        // 上万条评论的档案每多拷一份就多占十几 MB
+        if (old == null) return incoming
+        val cleanOld = old
+        val cleanNew = incoming
 
         val mergedMap = LinkedHashMap<String, Comment>()
         val oldById = cleanOld.comments.associateBy { it.id }
@@ -355,8 +368,11 @@ object WorkComments {
         }
     }
 
-    /** 导出为清晰可读的纯文本（直接落盘为 `comments.txt`，也可用于分享） */
-    fun formatText(archive: Archive): String = buildString {
+    /** 导出为清晰可读的纯文本（也可用于分享；落盘时用的是流式的 [writeText]） */
+    fun formatText(archive: Archive): String = buildString { writeText(archive) }
+
+    /** 把档案写成纯文本，边写边输出：上万条评论也不会先在内存里拼出一个大字符串 */
+    private fun Appendable.writeText(archive: Archive) {
         val timeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
         fun fmtTime(ms: Long): String = if (ms > 0L) timeFmt.format(Date(ms)) else ""
 
@@ -447,12 +463,24 @@ object WorkComments {
         else -> count.toString()
     }
 
-    private fun writeAtomic(target: File, content: String) {
+    private fun writeAtomic(target: File, content: String) = writeAtomic(target) { it.write(content) }
+
+    /**
+     * 先写到临时文件再改名替换：写到一半出错（比如内存不够）时，原来的文件还是完好的。
+     * 内容由 [write] 边生成边写，不在内存里攒成一整份
+     */
+    private inline fun writeAtomic(target: File, write: (java.io.BufferedWriter) -> Unit) {
         val tmp = File(target.parentFile, target.name + ".tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
+        try {
+            java.io.BufferedWriter(java.io.OutputStreamWriter(java.io.FileOutputStream(tmp), Charsets.UTF_8)).use { write(it) }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Throwable) {
+            // 没写完的临时文件不能留下：下次会被当成半个档案
             tmp.delete()
+            throw e
         }
     }
 

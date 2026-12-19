@@ -193,7 +193,8 @@ object CommentGuard {
      * 会话额度用完时已抓的数据照常落盘，剩下的下一轮接着补。
      */
     const val BACKFILL_MAIN_PAGES_PER_SESSION = 60
-    const val BACKFILL_REPLY_REQUESTS_PER_SESSION = 120
+    // 一个上万条评论的作品有几千个楼要展开：额度太小就要分几十轮，每轮结束都要把十几 MB 的档案重写一遍
+    const val BACKFILL_REPLY_REQUESTS_PER_SESSION = 300
 
     /**
      * 根据主评上限给出每个作品最多展开多少个「有回复的楼层」，防止爆款单作品发出上百次 reply 请求；

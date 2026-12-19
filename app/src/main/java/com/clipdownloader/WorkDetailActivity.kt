@@ -221,10 +221,17 @@ class WorkDetailActivity : AppCompatActivity() {
     private fun reload() {
         val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
         lifecycleScope.launch {
+            // 评论特别多的作品（上万条）在内存小的手机上可能装不下：提示一下，不能让 App 崩溃
+            var outOfMemory = false
             val pair = withContext(Dispatchers.IO) {
                 val current = LibraryWorks.build(recordStore.getRecords(), allRoots())
                     .firstOrNull { it.token == token }
-                val archive = current?.dir?.takeIf { it.isNotBlank() }?.let { WorkComments.load(File(it)) }
+                val archive = try {
+                    current?.dir?.takeIf { it.isNotBlank() }?.let { WorkComments.load(File(it)) }
+                } catch (e: OutOfMemoryError) {
+                    outOfMemory = true
+                    null
+                }
                 current to archive
             }
             if (isFinishing || isDestroyed) return@launch
@@ -232,6 +239,9 @@ class WorkDetailActivity : AppCompatActivity() {
             if (current == null) {
                 finish()
                 return@launch
+            }
+            if (outOfMemory) {
+                lastFetchError = "内存不足，这个作品的评论太多，本机打不开评论列表（文件里的评论都还在）"
             }
             work = current
             awemeId = downloadManager.resolveDouyinAwemeId(current)

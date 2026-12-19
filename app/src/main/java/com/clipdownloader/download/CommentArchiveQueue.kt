@@ -430,6 +430,10 @@ class CommentArchiveQueue private constructor(context: Context) {
                             notifyStateChanged()
                         }
                     )
+                } catch (e: OutOfMemoryError) {
+                    // 评论太多、内存装不下：按这个任务失败处理，不让整个 App 崩溃后又被拉起来从头抓
+                    LogFile.e(TAG, "内存不足，aweme=${task.awemeId} 的评论处理不了", e)
+                    DouyinCommentFetcher.FetchResult(null, error = "内存不足：这个作品的评论太多，本机内存装不下")
                 } catch (e: Exception) {
                     LogFile.w(TAG, "评论队列执行异常 aweme=${task.awemeId}: ${e.message}")
                     DouyinCommentFetcher.FetchResult(null, error = "拉取评论异常：${e.javaClass.simpleName}")
