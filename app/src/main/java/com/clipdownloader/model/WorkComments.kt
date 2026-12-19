@@ -335,6 +335,42 @@ object WorkComments {
         }
     }
 
+    /**
+     * 主评这一轮抓完后，给展开过的楼层挂上回复：这些楼层标记「已翻到底」；
+     * 没展开的楼层原样保留，本来就没人回复的楼层也算已翻到底。
+     *
+     * @param prepare 回复入库前的处理（下载回复配图）：纯逻辑之外的事都从这里注入
+     */
+    fun attachReplies(
+        main: List<Comment>,
+        fetched: Map<String, List<CommentReply>>,
+        doneThreadIds: Set<String>,
+        prepare: (List<CommentReply>) -> List<CommentReply>
+    ): List<Comment> = main.map { c ->
+        val reps = fetched[c.id].orEmpty()
+        if (c.id in doneThreadIds) {
+            c.copy(replyTotal = maxOf(c.replyTotal, reps.size), replies = prepare(reps), repliesDone = true)
+        } else {
+            c.copy(repliesDone = c.replyTotal <= 0)
+        }
+    }
+
+    /**
+     * 只补回复的一轮结束后，把这一轮展开的楼层合并回档案：这些楼层挂上新抓到的回复并标记「已翻到底」，
+     * 其余原样不动（楼层原有的旧回复在 [merge] 时按 ID 合并回来，不会丢）。
+     *
+     * @param prepare 回复入库前的处理（下载回复配图）
+     */
+    fun attachFetchedReplies(
+        base: List<Comment>,
+        fetched: Map<String, List<CommentReply>>,
+        doneThreadIds: Set<String>,
+        prepare: (List<CommentReply>) -> List<CommentReply>
+    ): List<Comment> = base.map { c ->
+        if (c.id !in doneThreadIds) c
+        else c.copy(replies = prepare(fetched[c.id].orEmpty()), repliesDone = true)
+    }
+
     /** 排序 + 筛选（纯 Kotlin，供评论页实时搜索与「仅看作者」使用） */
     fun filterAndSort(
         comments: List<Comment>,

@@ -450,35 +450,20 @@ class DouyinCommentFetcher {
                 }
             }
 
-            // 3) 给这一轮展开的楼层挂上回复（回复的配图也下载到 comments_media/）。
-            //    主评在翻页时就已经转好、配图也已下载，这里不用再碰原始响应
+            // 3) 把这一轮展开的楼层挂上回复（回复的配图也下载到 comments_media/）。
+            //    合并规则在 WorkComments 里（有单测）：主评阶段用 attachReplies，只补回复的阶段用 attachFetchedReplies
             fun List<WorkComments.CommentReply>.withMedia(): List<WorkComments.CommentReply> = map { r ->
                 if (r.media.isEmpty()) r else r.copy(media = downloadCommentMedia(r.id, r.media))
             }
             val parsedAll: List<WorkComments.Comment> = if (mode == Phase.REPLIES) {
-                // 只补回复：主评（文案、配图、已抓过的回复）原样沿用，只给这一轮展开的楼层挂上回复、
-                // 标记「已翻到底」（已有的旧回复在 merge 时按 ID 合并回来）
-                existing!!.comments.map { c ->
-                    if (c.id !in doneThreadIds) c else c.copy(replies = repliesByParent[c.id].orEmpty().withMedia(), repliesDone = true)
-                }
+                WorkComments.attachFetchedReplies(existing!!.comments, repliesByParent, doneThreadIds) { it.withMedia() }
             } else {
-                parsedComments.map { c ->
-                    val reps = repliesByParent[c.id]
-                    if (c.id in doneThreadIds) {
-                        c.copy(
-                            replyTotal = maxOf(c.replyTotal, reps.orEmpty().size),
-                            replies = reps.orEmpty().withMedia(),
-                            repliesDone = true
-                        )
-                    } else {
-                        c.copy(repliesDone = c.replyTotal <= 0)
-                    }
-                }
+                WorkComments.attachReplies(parsedComments, repliesByParent, doneThreadIds) { it.withMedia() }
             }
 
             val incoming = if (mode == Phase.REPLIES) {
                 existing!!.copy(
-                    comments = parsedComments,
+                    comments = parsedAll,
                     fetchedAt = System.currentTimeMillis(),
                     truncated = truncated,
                     repliesPending = repliesPending
@@ -552,7 +537,6 @@ class DouyinCommentFetcher {
         var cursor = 0L
         var page = 1
         var requests = 0
-        var emptyShellRetries = 0
         while (out.size < maxReplies && page <= CommentGuard.MAX_REPLY_PAGES) {
             val count = minOf(20, maxReplies - out.size).coerceAtLeast(1)
             val pairs = basePairs(uifid) + listOf(
@@ -597,13 +581,11 @@ class DouyinCommentFetcher {
             }
             circuitBreaker?.recordSuccess()
             noteSuccess()
-            // 空壳（状态码正常却没有评论列表）：原样再请求，仍然没有才当作这个楼没有回复
+            // 空壳（状态码正常却没有评论列表）：实测几乎都是确定性的——同一个楼重试还是空壳
+            // （423 个楼里 422 个），也就是这个楼没有可见的回复。不重试，直接当作没有
             val arr = json.optJSONArray("comments")
-            if (arr == null && page == 1 && emptyShellRetries < EMPTY_SHELL_RETRIES) {
-                emptyShellRetries++
-                LogFile.d(TAG, "楼层回复返回空壳 cid=$commentId，1 秒后原样重试（第 $emptyShellRetries 次）：${json.toString().take(800)}")
-                delay(1000L)
-                continue
+            if (arr == null) {
+                LogFile.d(TAG, "楼层回复返回空壳，当作没有回复 cid=$commentId")
             }
             if (arr == null || arr.length() == 0) break
             var added = 0
@@ -940,8 +922,8 @@ class DouyinCommentFetcher {
     companion object {
         private const val TAG = "DouyinCommentFetcher"
         private const val COMMENT_LIST_API = "https://www.douyin.com/aweme/v1/web/comment/list/"
-        /** 接口返回「空壳」（状态码正常却没有评论列表）时，原样重试几次 */
-        private const val EMPTY_SHELL_RETRIES = 2
+        /** 主评列表返回「空壳」（状态码正常却没有评论列表）时，原样重试几次（实测同一个作品重试还是空壳，只试一次） */
+        private const val EMPTY_SHELL_RETRIES = 1
 
         /** 主评列表：接口说「还有更多」时，连续几页没有新评论 / 游标不前进才认定翻不动了 */
         private const val MAX_STALLED_PAGES = 5

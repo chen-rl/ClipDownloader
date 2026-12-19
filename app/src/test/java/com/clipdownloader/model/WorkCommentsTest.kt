@@ -294,6 +294,66 @@ class WorkCommentsTest {
         assertFalse(WorkComments.summaryFile(dir).exists())
     }
 
+    @Test
+    fun attachFetchedReplies_marksProcessedThreadsDone_andTheSavedArchiveReflectsIt() {
+        val old = WorkComments.Archive(
+            workId = "w", mainDone = true,
+            comments = listOf(
+                // c1 以前抓到过 1 条回复，但没标记「已翻到底」：这一轮重新展开，抓到 2 条（含原来那条）
+                WorkComments.Comment(id = "c1", replyTotal = 2, replies = listOf(WorkComments.CommentReply(id = "r1", text = "旧回复"))),
+                WorkComments.Comment(id = "c2", replyTotal = 5),
+                WorkComments.Comment(id = "c3", replyTotal = 4),
+                WorkComments.Comment(id = "c4", replyTotal = 0)
+            )
+        )
+        val fetched = mapOf(
+            "c1" to listOf(WorkComments.CommentReply(id = "r1", text = "旧回复"), WorkComments.CommentReply(id = "r2", text = "新回复")),
+            // c2：接口返回空（这个楼没有可见的回复），也算处理过
+            // c3：不在「这一轮处理过的楼层」里（这一轮额度用完没轮到它），即使有数据也不能用
+            "c3" to listOf(WorkComments.CommentReply(id = "r3", text = "c3 的回复"))
+        )
+        val merged = WorkComments.merge(
+            old, old.copy(comments = WorkComments.attachFetchedReplies(old.comments, fetched, setOf("c1", "c2")) { it })
+        )
+
+        // 处理过的两个楼层：已翻到底；c1 的新旧回复都在
+        val c1 = merged.comments.first { it.id == "c1" }
+        assertTrue(c1.repliesDone)
+        assertEquals(listOf("r1", "r2"), c1.replies.map { it.id })
+        assertTrue(merged.comments.first { it.id == "c2" }.repliesDone)
+        // 没处理的楼层保持原样
+        val c3 = merged.comments.first { it.id == "c3" }
+        assertFalse(c3.repliesDone)
+        assertTrue(c3.replies.isEmpty())
+        assertEquals(1, merged.pendingReplyThreads())   // 只剩 c3
+
+        // 落盘再读回来也是这样。
+        // 回归：曾经「只补回复」的一轮保存时写进去的是空列表，进度永远不前进、同一个作品被一轮轮反复抓
+        val dir = tmp.newFolder("2026-12-05_回复合并_88078389d5")
+        WorkComments.save(dir, merged)
+        val back = WorkComments.load(dir)!!
+        assertEquals(1, back.pendingReplyThreads())
+        assertEquals(2, back.comments.first { it.id == "c1" }.replies.size)
+        assertEquals(1, WorkComments.quickSummary(dir).pendingThreads)
+    }
+
+    @Test
+    fun attachReplies_marksExpandedThreads_andCommentlessThreadsAsDone() {
+        val main = listOf(
+            WorkComments.Comment(id = "a", replyTotal = 3),
+            WorkComments.Comment(id = "b", replyTotal = 2),
+            WorkComments.Comment(id = "c", replyTotal = 0)
+        )
+        val out = WorkComments.attachReplies(
+            main, mapOf("a" to listOf(WorkComments.CommentReply(id = "r1"))), setOf("a")
+        ) { reps -> reps.map { it.copy(text = "处理过") } }
+        assertTrue(out[0].repliesDone)
+        assertEquals("处理过", out[0].replies.single().text)
+        assertEquals(3, out[0].replyTotal)
+        assertFalse(out[1].repliesDone)
+        assertTrue(out[2].repliesDone)
+    }
+
     private fun pretty(a: WorkComments.Archive): String =
         com.google.gson.GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(a)
 
