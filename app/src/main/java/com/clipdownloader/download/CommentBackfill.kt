@@ -184,19 +184,19 @@ class CommentBackfill private constructor(context: Context) {
                 unlinked++
                 continue
             }
-            val archive = WorkComments.load(File(w.dir))
+            // 只读摘要文件（comments.summary），不解析动辄几 MB 的完整档案
+            val s = WorkComments.quickSummary(File(w.dir))
             meta[w.token] = w to id
             items.add(
                 CommentBackfillPlan.Item(
                     token = w.token,
                     platform = w.platform,
-                    hasArchive = archive != null,
-                    mainPending = archive?.mainPending == true,
-                    mainDone = archive?.mainDone == true,
-                    mainLimit = archive?.mainLimit ?: CommentGuard.LIMIT_ALL,
+                    hasArchive = s.present,
+                    mainPending = s.mainPending,
+                    mainDone = s.mainDone,
+                    mainLimit = if (s.present) s.mainLimit else CommentGuard.LIMIT_ALL,
                     // 档案上标了「回复待补」，或者还有楼层的回复没翻到底（旧版本的档案都属于后者）
-                    repliesPending = archive != null &&
-                        (archive.repliesPending || archive.pendingReplyThreads() > 0),
+                    repliesPending = s.present && (s.repliesPending || s.pendingThreads > 0),
                     failCount = prefs.getCommentFailCount(w.token),
                     publishTimeMs = w.publishTimeMs
                 )

@@ -43,6 +43,7 @@ import com.google.android.material.color.MaterialColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.core.view.updateLayoutParams
 import java.io.File
 import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
@@ -90,7 +91,7 @@ class WorkDetailActivity : AppCompatActivity() {
 
     private val recordListener: (List<DownloadRecord>) -> Unit = { reload() }
     private val queueStateListener: () -> Unit = {
-        if (!isFinishing && !isDestroyed) renderComments()
+        if (!isFinishing && !isDestroyed) renderComments(refreshList = false)
     }
     private val queueCompletionListener: (CommentArchiveQueue.CompletionEvent) -> Unit = { ev ->
         val w = work
@@ -172,7 +173,10 @@ class WorkDetailActivity : AppCompatActivity() {
             val showComments = checkedId == R.id.btn_tab_comments
             binding.layoutTabFiles.visibility = if (showComments) View.GONE else View.VISIBLE
             binding.layoutTabComments.visibility = if (showComments) View.VISIBLE else View.GONE
-            if (showComments) maybeAutoFetchComments()
+            if (showComments) {
+                fitCommentsListHeight()
+                maybeAutoFetchComments()
+            }
         }
 
         // 评论工具条：排序、仅看作者、搜索、拉取/更新、分享
@@ -235,9 +239,21 @@ class WorkDetailActivity : AppCompatActivity() {
             bind(current)
             renderComments()
             if (binding.tabWorkDetail.checkedButtonId == R.id.btn_tab_comments) {
+                fitCommentsListHeight()
                 maybeAutoFetchComments()
             }
         }
+    }
+
+    /**
+     * 评论列表放在整页的滚动容器里。评论可能有几千条，列表不能「有多高铺多高」——
+     * 那样系统会一次性把全部条目都铺出来（实测九千多条评论时界面直接卡死）。
+     * 所以给它正好一屏的高度，让它自己滚动；上面的标题区照常跟着整页滚。
+     */
+    private fun fitCommentsListHeight() {
+        val viewport = binding.scrollDetail.height.takeIf { it > 0 }
+            ?: (resources.displayMetrics.heightPixels - binding.toolbar.height)
+        binding.recyclerComments.updateLayoutParams { height = viewport }
     }
 
     private fun bind(w: LibraryWorks.Work) {
@@ -283,7 +299,12 @@ class WorkDetailActivity : AppCompatActivity() {
         fetchComments(isAuto = true)
     }
 
-    private fun renderComments() {
+    /**
+     * 渲染评论页。
+     * @param refreshList 是否重排列表。队列进度每变一次都会走到这里，几千条评论时重排一次不便宜：
+     *        进度变化只刷新按钮和状态文字（[refreshList] = false），搜索 / 排序 / 抓取完成才重排
+     */
+    private fun renderComments(refreshList: Boolean = true) {
         val w = work ?: return
         val archive = commentsArchive
         val isDouyin = w.platform == Platform.DOUYIN
@@ -371,6 +392,9 @@ class WorkDetailActivity : AppCompatActivity() {
             }
             return
         }
+
+        // 列表已经在显示、这次只是队列状态变了：评论内容和搜索条件都没变，不用重排
+        if (!refreshList && binding.recyclerComments.visibility == View.VISIBLE) return
 
         val filtered = WorkComments.filterAndSort(
             archive!!.comments,

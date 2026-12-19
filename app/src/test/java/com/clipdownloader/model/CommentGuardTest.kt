@@ -115,6 +115,28 @@ class CommentGuardTest {
     }
 
     @Test
+    fun cooldown_growsWithRepeatedTrips_andResetsAfterALongCleanPeriod() {
+        // 默认：第一次 3 分钟，短时间内的第 2、3、4 次逐次翻倍，最长 15 分钟
+        assertEquals(180_000L, CommentGuard.cooldownForTrip(1))
+        assertEquals(360_000L, CommentGuard.cooldownForTrip(2))
+        assertEquals(720_000L, CommentGuard.cooldownForTrip(3))
+        assertEquals(900_000L, CommentGuard.cooldownForTrip(4))
+        assertEquals(80_000L, CommentGuard.cooldownForTrip(3, baseMs = 20_000L))
+
+        var now = 1_000_000L
+        val cb = CommentGuard.CircuitBreaker(tripThreshold = 1, cooldownMs = 60_000L) { now }
+        assertTrue(cb.recordRisk("第一次"))
+        assertEquals(60_000L, cb.remainingCooldownMs())
+        now += 60_001L
+        assertTrue(cb.recordRisk("第二次"))
+        assertEquals(120_000L, cb.remainingCooldownMs())
+        // 很久没再出信号：再出时从头算
+        now += 120_001L + CommentGuard.COOLDOWN_RESET_MS
+        assertTrue(cb.recordRisk("隔了很久"))
+        assertEquals(60_000L, cb.remainingCooldownMs())
+    }
+
+    @Test
     fun isRiskResponse_identifiesHttpAndEmptyBodySignals() {
         assertTrue(CommentGuard.isRiskResponse(403, hasValidJson = false, statusCode = -1))
         assertTrue(CommentGuard.isRiskResponse(429, hasValidJson = false, statusCode = -1))

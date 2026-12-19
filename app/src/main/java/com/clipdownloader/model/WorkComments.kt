@@ -21,9 +21,11 @@ object WorkComments {
     const val SCHEMA_VERSION = 1
     const val JSON_FILE_NAME = "comments.json"
     const val TXT_FILE_NAME = "comments.txt"
+    const val SUMMARY_FILE_NAME = "comments.summary"
     const val MEDIA_DIR_NAME = "comments_media"
 
     private val prettyGson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
+    private val plainGson = GsonBuilder().create()
 
     /** 评论或回复附带的图片 / 表情包 */
     data class CommentMedia(
@@ -115,11 +117,23 @@ object WorkComments {
     data class Summary(
         val savedCount: Int = 0,
         val totalCount: Int = 0,
-        val workId: String = ""
+        val workId: String = "",
+        /** 作品目录里确实有 comments.json */
+        val present: Boolean = false,
+        val mainPending: Boolean = false,
+        val mainDone: Boolean = false,
+        val mainLimit: Int = 0,
+        val repliesPending: Boolean = false,
+        /** 还没翻到底的「有回复的楼层」数 */
+        val pendingThreads: Int = 0,
+        val truncated: Boolean = false
     )
 
     fun jsonFile(workDir: File): File = File(workDir, JSON_FILE_NAME)
     fun txtFile(workDir: File): File = File(workDir, TXT_FILE_NAME)
+
+    /** 摘要文件：作品库扫描、后台补齐只读它，不用把动辄几 MB 的 comments.json 整个解析一遍 */
+    fun summaryFile(workDir: File): File = File(workDir, SUMMARY_FILE_NAME)
     fun mediaDir(workDir: File): File = File(workDir, MEDIA_DIR_NAME)
 
     /** 把相对路径 [localPath] 解析成作品目录里的实际文件（越界或为空返回 null） */
@@ -142,23 +156,45 @@ object WorkComments {
         }
     }
 
-    /** 快速摘要：没有 `comments.json` 时只做一次 stat 直接返回零，不增加磁盘 I/O */
+    /**
+     * 快速摘要：优先读 `comments.summary`（保存评论时顺带写的小文件），不去解析完整的 `comments.json`。
+     * 摘要不存在或比 `comments.json` 旧时才完整解析一次，并顺手把摘要补上。
+     */
     fun quickSummary(workDir: File): Summary {
         val file = jsonFile(workDir)
         if (!file.exists() || !file.isFile) return Summary()
+        val sf = summaryFile(workDir)
+        if (sf.isFile && sf.lastModified() >= file.lastModified()) {
+            runCatching { plainGson.fromJson(sf.readText(Charsets.UTF_8), Summary::class.java) }
+                .getOrNull()?.let { s -> if (s.present) return s.copy(workId = s.workId.orEmpty()) }
+        }
         val archive = load(workDir) ?: return Summary()
-        return Summary(
-            savedCount = archive.savedItemCount(),
-            totalCount = maxOf(archive.totalCount, archive.savedItemCount()),
-            workId = archive.workId
-        )
+        val s = summaryOf(archive)
+        runCatching { writeAtomic(sf, plainGson.toJson(s)) }
+        return s
     }
 
-    /** 同时落盘 `comments.json`（结构化数据）与 `comments.txt`（电脑/手机记事本直接可读） */
+    /** 从完整档案算出摘要 */
+    fun summaryOf(a: Archive): Summary = Summary(
+        savedCount = a.savedItemCount(),
+        totalCount = maxOf(a.totalCount, a.savedItemCount()),
+        workId = a.workId,
+        present = true,
+        mainPending = a.mainPending,
+        mainDone = a.mainDone,
+        mainLimit = a.mainLimit,
+        repliesPending = a.repliesPending,
+        pendingThreads = a.pendingReplyThreads(),
+        truncated = a.truncated
+    )
+
+    /** 同时落盘 `comments.json`（结构化数据）与 `comments.txt`（电脑/手机记事本直接可读），外加一份摘要 */
     fun save(workDir: File, archive: Archive) {
         if (!workDir.exists()) workDir.mkdirs()
         writeAtomic(jsonFile(workDir), prettyGson.toJson(archive))
         writeAtomic(txtFile(workDir), formatText(archive))
+        // 摘要最后写：它比 comments.json 新，才被认为有效
+        writeAtomic(summaryFile(workDir), plainGson.toJson(summaryOf(archive)))
     }
 
     /** 删除整个作品时联动清理评论档案与评论配图目录 */
@@ -167,6 +203,8 @@ object WorkComments {
         listOf(jsonFile(workDir), txtFile(workDir)).forEach { f ->
             if (f.exists() && f.delete()) removed++
         }
+        // 摘要只是内部缓存，不算进「删了几个文件」
+        summaryFile(workDir).delete()
         val mDir = mediaDir(workDir)
         if (mDir.exists()) {
             mDir.walkBottomUp().forEach { f ->

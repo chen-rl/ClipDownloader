@@ -1003,7 +1003,7 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="默认开启：下载完成后在后台排队保存评论、二级回复与配图（comments.json + comments.txt），先给每个作品补主评、再慢慢补回复；点开未抓评的作品「评论」页签会立即拉取；触发限流会自动熔断冷却 15 分钟"
+                            android:text="默认开启：下载完成后在后台排队保存评论、二级回复与配图（comments.json + comments.txt），先给每个作品补主评、再慢慢补回复；点开未抓评的作品「评论」页签会立即拉取；触发限流会自动暂停（首次 3 分钟，反复触发最长 15 分钟）后继续"
                             android:textSize="12sp"
                             android:textColor="?attr/colorOnSurfaceVariant"
                             android:layout_marginTop="2dp" />

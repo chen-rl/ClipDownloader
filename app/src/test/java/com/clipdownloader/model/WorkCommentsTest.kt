@@ -245,6 +245,59 @@ class WorkCommentsTest {
     }
 
     @Test
+    fun summary_sidecarIsWrittenOnSave_andReadWithoutParsingTheFullArchive() {
+        val dir = tmp.newFolder("2026-12-04_摘要测试_88078389d4")
+        // 没有档案：present = false
+        assertFalse(WorkComments.quickSummary(dir).present)
+
+        val archive = WorkComments.Archive(
+            workId = "aweme1", workToken = "88078389d4", totalCount = 100, truncated = true,
+            mainDone = true, mainLimit = 300, repliesPending = true,
+            comments = listOf(
+                WorkComments.Comment(id = "c1", replyTotal = 3, replies = listOf(WorkComments.CommentReply(id = "r1"))),
+                WorkComments.Comment(id = "c2", replyTotal = 7)
+            )
+        )
+        WorkComments.save(dir, archive)
+        assertTrue(WorkComments.summaryFile(dir).exists())
+
+        val s = WorkComments.quickSummary(dir)
+        assertTrue(s.present)
+        assertEquals(3, s.savedCount)
+        assertEquals(100, s.totalCount)
+        assertEquals("aweme1", s.workId)
+        assertTrue(s.mainDone)
+        assertEquals(300, s.mainLimit)
+        assertTrue(s.repliesPending)
+        assertEquals(2, s.pendingThreads)   // c1、c2 都还没翻到底
+        assertTrue(s.truncated)
+
+        // 摘要在、comments.json 却被改成解析不了：因为 comments.json 更新，会退回去完整解析；
+        // 解析失败按「没有档案」处理，不会把旧摘要当成现状
+        WorkComments.jsonFile(dir).writeText("{broken", Charsets.UTF_8)
+        WorkComments.jsonFile(dir).setLastModified(System.currentTimeMillis() + 2000)
+        assertFalse(WorkComments.quickSummary(dir).present)
+
+        // 旧版本存的档案没有摘要：读的时候完整解析一次，并顺手把摘要补上
+        WorkComments.jsonFile(dir).writeText(pretty(archive), Charsets.UTF_8)
+        WorkComments.jsonFile(dir).setLastModified(System.currentTimeMillis() + 4000)
+        assertFalse(WorkComments.summaryFile(dir).lastModified() >= WorkComments.jsonFile(dir).lastModified())
+        assertEquals(3, WorkComments.quickSummary(dir).savedCount)
+        // 摘要已按完整档案补写
+        val rewritten = com.google.gson.Gson().fromJson(
+            WorkComments.summaryFile(dir).readText(Charsets.UTF_8), WorkComments.Summary::class.java
+        )
+        assertTrue(rewritten.present)
+        assertEquals(3, rewritten.savedCount)
+        // 删除作品时摘要一起清掉
+        WorkComments.deleteAll(dir)
+        assertFalse(WorkComments.summaryFile(dir).exists())
+    }
+
+    private fun pretty(a: WorkComments.Archive): String =
+        com.google.gson.GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create().toJson(a)
+
+    @Test
     fun filterAndSort_supportsHotTimeAuthorOnlyAndKeywordSearch() {
         val list = listOf(
             WorkComments.Comment(id = "1", userName = "普通", text = "不错", likeCount = 50, createTimeMs = 1000L),

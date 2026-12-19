@@ -11,7 +11,7 @@ import kotlin.random.Random
  *    后台补齐（[Pace.BACKFILL]）用更慢的节奏、作品之间停得更久；
  * 2. 回复楼层软上限：爆款作品按「置顶 → 点赞高」只展开前 N 个高价值有回复楼层；
  * 3. 熔断冷却：连续 2 次风控信号（HTTP 403/429、200 空体、非 0 status_code）立刻熔断，
- *    丢弃后台排队并冷却 15 分钟；已登录态绝不反复硬撞。
+ *    丢弃后台排队并暂停 3 分钟起（反复触发最长 15 分钟）；已登录态绝不反复硬撞。
  */
 object CommentGuard {
 
@@ -57,6 +57,32 @@ object CommentGuard {
     /** 并行时跨线程任意两次请求之间的最小间隔 */
     const val PARALLEL_MIN_REQUEST_GAP_MS = 800L
 
+    // ---- 自适应节奏：不写死一个「安全速度」，而是从较慢起步、连续不出风控信号就逐档提速，一出信号立刻大幅放慢。
+    //      真实的速度上限由实测得到，而不是靠猜 ----
+
+    /** 起步间隔 */
+    const val ADAPTIVE_START_DELAY_MS = 400L
+    /** 提速的下限（加上约 0.3 秒的请求耗时，单路大约每秒 2 次） */
+    const val ADAPTIVE_MIN_DELAY_MS = 150L
+    /** 放慢的上限 */
+    const val ADAPTIVE_MAX_DELAY_MS = 4000L
+    /** 连续多少次正常返回就提速一档 */
+    const val ADAPTIVE_SPEEDUP_EVERY = 80
+    /** 每次提速到原来的 4/5 */
+    const val ADAPTIVE_SPEEDUP_NUM = 4
+    const val ADAPTIVE_SPEEDUP_DEN = 5
+    /** 出风控信号时，间隔乘以这个倍数 */
+    const val ADAPTIVE_RISK_FACTOR = 4
+    /** 已经到最快间隔后，再连续多少次正常返回就多开一路（每多开一路都要再稳这么久） */
+    const val ADAPTIVE_SECOND_STREAM_AFTER = 160
+    /** 自适应最多开到几路。出过风控信号后，这个上限会减半，不再反复去撞 */
+    const val ADAPTIVE_MAX_STREAMS = 8
+    /** 自适应时两个作品之间的停顿 */
+    const val ADAPTIVE_WORK_GAP_MIN_MS = 500L
+    const val ADAPTIVE_WORK_GAP_MAX_MS = 1_500L
+    /** 自适应开到两路时，跨线程任意两次请求之间的最小间隔 */
+    const val ADAPTIVE_MIN_REQUEST_GAP_MS = 120L
+
     /**
      * 后台补齐遇到网络异常（断网 / 超时 / DNS 失败）后暂停多久再试——不算风控，也不记作品失败。
      * 先等 30 秒；连续失败逐次翻倍（30 秒 → 1 分钟 → 2 分钟 → … 最长 10 分钟），成功一次就回到 30 秒。
@@ -77,8 +103,22 @@ object CommentGuard {
     /** 连续多少次风控信号触发熔断 */
     const val CONSECUTIVE_RISK_TO_TRIP = 2
 
-    /** 熔断后自动抓取暂停时长（15 分钟） */
-    const val COOLDOWN_MS = 15L * 60L * 1000L
+    /**
+     * 熔断后自动抓取暂停多久：第一次 [COOLDOWN_MS]（3 分钟），短时间内的第二次、第三次逐次翻倍，
+     * 最长 [COOLDOWN_MAX_MS]（15 分钟）。一次偶发的限流不该让补齐停一刻钟，反复撞才停得久。
+     */
+    const val COOLDOWN_MS = 3L * 60L * 1000L
+    const val COOLDOWN_MAX_MS = 15L * 60L * 1000L
+
+    /** 距上一次熔断超过这么久都没再出信号，熔断次数清零（下次再从最短的暂停开始） */
+    const val COOLDOWN_RESET_MS = 30L * 60L * 1000L
+
+    /** 第 [trips] 次熔断该暂停多久（[baseMs] 是第一次的时长） */
+    fun cooldownForTrip(trips: Int, baseMs: Long = COOLDOWN_MS): Long {
+        var ms = baseMs.coerceAtMost(COOLDOWN_MAX_MS)
+        repeat((trips - 1).coerceAtLeast(0)) { ms = minOf(ms * 2L, COOLDOWN_MAX_MS) }
+        return ms
+    }
 
     /** 请求节奏 */
     enum class Pace {
@@ -87,7 +127,9 @@ object CommentGuard {
         /** 后台补齐全部作品（稳档，默认）：更慢，作品之间停得更久 */
         BACKFILL,
         /** 后台补齐的快档：仍然串行、随机间隔，只是等得短。是否同样安全以实测为准 */
-        BACKFILL_FAST
+        BACKFILL_FAST,
+        /** 自适应：请求间隔由 [AdaptivePace] 按风控信号动态决定，这里只管作品之间的短停顿 */
+        ADAPTIVE
     }
 
     /** 区间随机抖动延迟，保证 min <= 结果 <= max */
@@ -115,6 +157,8 @@ object CommentGuard {
         Pace.NORMAL -> jitterMs(PAGE_DELAY_MIN_MS, PAGE_DELAY_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_PAGE_DELAY_MIN_MS, BACKFILL_PAGE_DELAY_MAX_MS, random)
         Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_PAGE_DELAY_MIN_MS, BACKFILL_FAST_PAGE_DELAY_MAX_MS, random)
+        // 自适应时请求间隔由 AdaptivePace 决定，这里只是兜底值
+        Pace.ADAPTIVE -> jitterMs(ADAPTIVE_MIN_DELAY_MS, ADAPTIVE_START_DELAY_MS, random)
     }
 
     /** 楼中楼回复请求之间的间隔 */
@@ -122,6 +166,7 @@ object CommentGuard {
         Pace.NORMAL -> jitterMs(REPLY_DELAY_MIN_MS, REPLY_DELAY_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_REPLY_DELAY_MIN_MS, BACKFILL_REPLY_DELAY_MAX_MS, random)
         Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_REPLY_DELAY_MIN_MS, BACKFILL_FAST_REPLY_DELAY_MAX_MS, random)
+        Pace.ADAPTIVE -> jitterMs(ADAPTIVE_MIN_DELAY_MS, ADAPTIVE_START_DELAY_MS, random)
     }
 
     /** 队列里两个作品之间的间隔 */
@@ -129,6 +174,7 @@ object CommentGuard {
         Pace.NORMAL -> jitterMs(WORK_GAP_MIN_MS, WORK_GAP_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_WORK_GAP_MIN_MS, BACKFILL_WORK_GAP_MAX_MS, random)
         Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_WORK_GAP_MIN_MS, BACKFILL_FAST_WORK_GAP_MAX_MS, random)
+        Pace.ADAPTIVE -> jitterMs(ADAPTIVE_WORK_GAP_MIN_MS, ADAPTIVE_WORK_GAP_MAX_MS, random)
     }
 
     /** 「不限制」的取值：主评、展开楼数、每楼回复数都不设上限，抖音给多少存多少 */
@@ -136,10 +182,10 @@ object CommentGuard {
 
     /**
      * 安全上限（不是给用户调的，只是防止接口异常时无限翻页）：
-     * 实测抖音主评列表一个作品最多给到 700 多条（见到最多 746 条；页面显示的总评论数有一部分接口取不到），
+     * 主评列表实测一个作品可以有好几千条（平台显示的总评论数里还有一部分取不到），1500 页 = 3 万条足够；
      * 一个楼的回复按 20 条一页，100 页足够翻到底。
      */
-    const val MAX_MAIN_PAGES = 300
+    const val MAX_MAIN_PAGES = 1500
     const val MAX_REPLY_PAGES = 100
 
     /**
@@ -206,8 +252,80 @@ object CommentGuard {
     }
 
     /**
+     * 自适应节奏（纯逻辑，线程安全）：不靠猜一个「安全速度」。
+     * - 从 [ADAPTIVE_START_DELAY_MS] 起步，每连续 [ADAPTIVE_SPEEDUP_EVERY] 次正常返回就提速一档，直到 [ADAPTIVE_MIN_DELAY_MS]；
+     * - 到最快间隔后，每再稳 [ADAPTIVE_SECOND_STREAM_AFTER] 次就多开一路并行，最多 [ADAPTIVE_MAX_STREAMS] 路；
+     * - 一出现风控信号（403 / 429 / 空体 / status 非 0）：间隔乘以 [ADAPTIVE_RISK_FACTOR]、回到单路，
+     *   并把路数上限砍一半（这次是在这个速度上出的问题，之后不再爬回去），再重新往上爬。
+     */
+    class AdaptivePace(
+        private val startDelayMs: Long = ADAPTIVE_START_DELAY_MS,
+        private val minDelayMs: Long = ADAPTIVE_MIN_DELAY_MS,
+        private val maxDelayMs: Long = ADAPTIVE_MAX_DELAY_MS,
+        private val random: Random = Random.Default
+    ) {
+        private var delayMs = startDelayMs
+        private var cleanStreak = 0
+        private var cleanAtFloor = 0
+        private var streams = 1
+        private var maxStreams = ADAPTIVE_MAX_STREAMS
+
+        /** 当前的目标间隔（毫秒，不含抖动） */
+        @Synchronized
+        fun currentDelayMs(): Long = delayMs
+
+        /** 现在几路并行 */
+        @Synchronized
+        fun streams(): Int = streams
+
+        /** 最多允许开到几路（出过风控信号后会降低） */
+        @Synchronized
+        fun maxStreams(): Int = maxStreams
+
+        /** 下一次请求前等多久：目标间隔 ±20% 抖动 */
+        fun nextDelayMs(): Long {
+            val d = currentDelayMs()
+            return d * (80 + random.nextInt(41)) / 100
+        }
+
+        /** 每次正常返回后调用；返回 true 表示节奏变了（提速了，或多开了一路） */
+        @Synchronized
+        fun recordSuccess(): Boolean {
+            cleanStreak++
+            if (cleanStreak < ADAPTIVE_SPEEDUP_EVERY) return false
+            cleanStreak = 0
+            if (delayMs > minDelayMs) {
+                delayMs = maxOf(minDelayMs, delayMs * ADAPTIVE_SPEEDUP_NUM / ADAPTIVE_SPEEDUP_DEN)
+                cleanAtFloor = 0
+                return true
+            }
+            // 已经到最快间隔：每再稳一阵子就多开一路
+            cleanAtFloor += ADAPTIVE_SPEEDUP_EVERY
+            if (cleanAtFloor >= ADAPTIVE_SECOND_STREAM_AFTER && streams < maxStreams) {
+                streams++
+                cleanAtFloor = 0
+                return true
+            }
+            return false
+        }
+
+        /** 出现风控信号：立刻大幅放慢、回到单路，并把路数上限砍一半。返回 true 表示间隔变大了 */
+        @Synchronized
+        fun recordRisk(): Boolean {
+            cleanStreak = 0
+            cleanAtFloor = 0
+            streams = 1
+            maxStreams = maxOf(1, maxStreams / 2)
+            val before = delayMs
+            delayMs = minOf(maxDelayMs, delayMs * ADAPTIVE_RISK_FACTOR)
+            return delayMs != before
+        }
+    }
+
+    /**
      * 线程安全的风控熔断器：
-     * - 连续收到 [tripThreshold] 次风控信号即进入 [cooldownMs] 冷却期；
+     * - 连续收到 [tripThreshold] 次风控信号即进入冷却期：第一次 [cooldownMs]（默认 3 分钟），
+     *   短时间内再次熔断逐次翻倍，最长 [COOLDOWN_MAX_MS]；距上次熔断超过 [COOLDOWN_RESET_MS] 则重新从最短开始；
      * - 任意一次成功响应立即清零连续计数与冷却态；
      * - 自动任务严格遵守冷却期，用户显式点击「拉取/更新评论」可放行一次探测。
      */
@@ -219,6 +337,8 @@ object CommentGuard {
         private var consecutiveRisk = 0
         private var cooldownUntilMs = 0L
         private var lastReason = ""
+        private var trips = 0
+        private var lastTripAtMs = 0L
 
         @Synchronized
         fun recordSuccess() {
@@ -236,10 +356,14 @@ object CommentGuard {
                 cooldownUntilMs = 0L
                 consecutiveRisk = 0
             }
+            // 已经很久没出过信号：这次算新的第一次，暂停时长从头算
+            if (trips > 0 && now - lastTripAtMs >= COOLDOWN_RESET_MS) trips = 0
             lastReason = reason
             consecutiveRisk++
             if (tripImmediately || consecutiveRisk >= tripThreshold) {
-                cooldownUntilMs = now + cooldownMs
+                trips++
+                lastTripAtMs = now
+                cooldownUntilMs = now + cooldownForTrip(trips, cooldownMs)
                 return true
             }
             return false

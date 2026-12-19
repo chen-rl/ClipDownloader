@@ -123,10 +123,13 @@ class DouyinCommentFetcher {
         onRequestSent: (() -> Unit)? = null,
         maxReplyRequestsThisSession: Int = Int.MAX_VALUE,
         /** 多路并行时，这次任务的每个请求发出前，与「任意一次请求」至少隔这么久（0 = 不限） */
-        minRequestGapMs: Long = 0L
+        minRequestGapMs: Long = 0L,
+        /** 自适应节奏（后台补齐用）：请求间隔按风控信号动态调整；为空时按 [pace] 的固定间隔 */
+        adaptive: CommentGuard.AdaptivePace? = null
     ): FetchResult = withContext(Dispatchers.IO) {
         this@DouyinCommentFetcher.onRequestSent = onRequestSent
         this@DouyinCommentFetcher.minRequestGapMs = minRequestGapMs
+        this@DouyinCommentFetcher.adaptivePace = adaptive
         val cleanId = awemeId.trim()
         if (cleanId.isBlank()) {
             return@withContext FetchResult(null, error = "缺少抖音作品 ID，无法拉取评论")
@@ -157,15 +160,27 @@ class DouyinCommentFetcher {
             var page = 1
             val mainCap = if (maxComments == CommentGuard.LIMIT_ALL) Int.MAX_VALUE else maxComments
             val totalText = if (mainCap == Int.MAX_VALUE) "…" else "/$mainCap…"
+            // 诊断用：最后一页说了什么；抖音给的「继续加载」凭证（如果有）下一页带回去
+            var whaleCutToken = ""
+            var lastHasMore = -1
+            var lastPageSize = -1
+            var firstKeys = ""
+            var emptyShellRetries = 0
+            // 连续几页没有新评论 / 游标不前进（接口说「还有更多」时用来判断是不是真的翻不动了）
+            var stalledPages = 0
+            var cursorStalls = 0
+            var stopReason = ""
 
             while (mode != Phase.REPLIES) {
                 if (rawComments.size >= mainCap) {
                     truncated = true // 到了用户设的上限
+                    stopReason = "到了用户设的上限"
                     break
                 }
                 if (page > CommentGuard.MAX_MAIN_PAGES) {
                     // 安全上限：接口一直说「还有更多」也不接着翻了
                     truncated = true
+                    stopReason = "到了安全上限（${CommentGuard.MAX_MAIN_PAGES} 页）"
                     break
                 }
                 onProgress?.invoke("正在拉取评论 ${rawComments.size}$totalText")
@@ -179,7 +194,7 @@ class DouyinCommentFetcher {
                     "count" to count.toString(),
                     "item_type" to "0",
                     "insert_ids" to "",
-                    "whale_cut_token" to "",
+                    "whale_cut_token" to whaleCutToken,
                     "cut_version" to "1",
                     "rcFT" to ""
                 )
@@ -211,6 +226,7 @@ class DouyinCommentFetcher {
                         else -> "HTTP $code"
                     }
                     LogFile.w(TAG, "拉取一级评论失败 aweme=$cleanId page=$page $reason risk=$isRisk")
+                    if (isRisk) noteRisk()
                     if (isRisk && circuitBreaker != null) {
                         val immediate = loggedIn && (code == 403 || code == 429)
                         if (circuitBreaker.recordRisk(reason, tripImmediately = immediate)) {
@@ -237,9 +253,31 @@ class DouyinCommentFetcher {
                 }
 
                 circuitBreaker?.recordSuccess()
+                noteSuccess()
                 if (totalCount == 0) totalCount = json.optInt("total", 0)
+                if (firstKeys.isEmpty()) {
+                    firstKeys = json.keys().asSequence().joinToString(",")
+                    LogFile.d(TAG, "评论列表响应字段 aweme=$cleanId：$firstKeys")
+                }
+                whaleCutToken = json.optString("whale_cut_token", "").takeIf { it.isNotBlank() && it != "null" }.orEmpty()
                 val arr = json.optJSONArray("comments")
-                if (arr == null || arr.length() == 0) break
+                // 偶发：接口返回一个状态码正常、却没有评论列表的「空壳」（实测约 10% 的作品第一页会遇到，
+                // 而同一个作品平时能拿到几十条）。这不是「没有评论」，原样再请求；仍然没有才当作真的没有
+                if (arr == null && page == 1 && emptyShellRetries < EMPTY_SHELL_RETRIES) {
+                    emptyShellRetries++
+                    LogFile.d(
+                        TAG,
+                        "评论列表返回空壳 aweme=$cleanId，1 秒后原样重试（第 $emptyShellRetries 次）：${json.toString().take(1500)}"
+                    )
+                    delay(1000L)
+                    continue
+                }
+                lastHasMore = json.optInt("has_more", -1)
+                lastPageSize = arr?.length() ?: -1
+                if (arr == null || arr.length() == 0) {
+                    stopReason = "接口返回了空的一页"
+                    break
+                }
                 var added = 0
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
@@ -251,19 +289,46 @@ class DouyinCommentFetcher {
                 }
                 val hasMore = json.optInt("has_more", 0) == 1
                 val nextCursor = json.optLong("cursor", -1L)
-                if (!hasMore) break
+                if (!hasMore) {
+                    stopReason = "接口说没有更多了"
+                    break
+                }
                 if (rawComments.size >= mainCap) {
                     truncated = true
+                    stopReason = "到了用户设的上限"
                     break
                 }
-                if (added == 0 || nextCursor <= cursor) {
-                    // 游标不动了，剩下的拿不到
+                // 接口说「还有更多」就接着翻。整页都是见过的评论（页与页之间有重叠）、或者游标没前进，
+                // 以前一遇到就停——实测会把几千条的主评列表在几百条处掐断。现在只记一笔，连续好几页才停
+                stalledPages = if (added == 0) stalledPages + 1 else 0
+                if (nextCursor > cursor) {
+                    cursor = nextCursor
+                    cursorStalls = 0
+                } else {
+                    cursorStalls++
+                    // 游标不动：自己往前挪一页，试着跳过卡住的地方
+                    cursor += arr.length().coerceAtLeast(count)
+                }
+                if (stalledPages >= MAX_STALLED_PAGES || cursorStalls >= MAX_CURSOR_STALLS) {
                     truncated = true
+                    stopReason = if (stalledPages >= MAX_STALLED_PAGES) {
+                        "连续 $stalledPages 页没有新评论（接口仍说还有更多）"
+                    } else {
+                        "游标连续 $cursorStalls 页不前进"
+                    }
                     break
                 }
-                cursor = nextCursor
                 page++
-                delay(CommentGuard.pageDelayMs(pace))
+                delay(nextDelay(pace))
+            }
+
+            if (mode != Phase.REPLIES) {
+                // 诊断：列表是在哪一页、因为什么停下的
+                LogFile.d(
+                    TAG,
+                    "主评列表结束 aweme=$cleanId：到第 $page 页为止共 ${rawComments.size} 条；停止原因=$stopReason；" +
+                        "最后一页 has_more=$lastHasMore、返回 $lastPageSize 条；截断=$truncated；空壳重试 $emptyShellRetries 次"
+                )
             }
 
             // 2) 楼中楼回复：每个「有回复的楼层」都展开，按置顶 → 点赞高依次拉，每个楼层翻到底为止
@@ -319,7 +384,7 @@ class DouyinCommentFetcher {
                         }
                         // 楼层之间隔开；紧接着主评翻页的第一个楼层也隔开（只补回复的第一个请求前面已经有作品间隔）
                         if (idx > 0 || mode != Phase.REPLIES) {
-                            delay(CommentGuard.replyDelayMs(pace))
+                            delay(nextDelay(pace, reply = true))
                         }
                         val cid = selectedIds[idx]
                         onProgress?.invoke("正在拉取回复 ${idx + 1}/${selectedIds.size}…")
@@ -478,6 +543,7 @@ class DouyinCommentFetcher {
         var cursor = 0L
         var page = 1
         var requests = 0
+        var emptyShellRetries = 0
         while (out.size < maxReplies && page <= CommentGuard.MAX_REPLY_PAGES) {
             val count = minOf(20, maxReplies - out.size).coerceAtLeast(1)
             val pairs = basePairs(uifid) + listOf(
@@ -503,6 +569,7 @@ class DouyinCommentFetcher {
                     "拉取二级回复失败 cid=$commentId page=$page HTTP=$code status=$status " +
                         "risk=$isRisk 网络=${res.networkError}"
                 )
+                if (isRisk) noteRisk()
                 var tripped = false
                 if (isRisk && circuitBreaker != null) {
                     val immediate = loggedIn && (code == 403 || code == 429)
@@ -520,8 +587,16 @@ class DouyinCommentFetcher {
                 )
             }
             circuitBreaker?.recordSuccess()
-            val arr = json.optJSONArray("comments") ?: break
-            if (arr.length() == 0) break
+            noteSuccess()
+            // 空壳（状态码正常却没有评论列表）：原样再请求，仍然没有才当作这个楼没有回复
+            val arr = json.optJSONArray("comments")
+            if (arr == null && page == 1 && emptyShellRetries < EMPTY_SHELL_RETRIES) {
+                emptyShellRetries++
+                LogFile.d(TAG, "楼层回复返回空壳 cid=$commentId，1 秒后原样重试（第 $emptyShellRetries 次）：${json.toString().take(800)}")
+                delay(1000L)
+                continue
+            }
+            if (arr == null || arr.length() == 0) break
             var added = 0
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
@@ -535,7 +610,7 @@ class DouyinCommentFetcher {
             if (!hasMore || added == 0 || nextCursor <= cursor) break
             cursor = nextCursor
             page++
-            delay(CommentGuard.replyDelayMs(pace))
+            delay(nextDelay(pace, reply = true))
         }
         return ReplyFetch(out, requests = requests)
     }
@@ -761,6 +836,29 @@ class DouyinCommentFetcher {
     private val requestSlotLock = Any()
     private var nextRequestAtElapsed = 0L
 
+    /** 自适应节奏（多路并行时各路共用同一个） */
+    @Volatile private var adaptivePace: CommentGuard.AdaptivePace? = null
+
+    /** 下一次请求前等多久：有自适应节奏就听它的，否则用固定档位 */
+    private fun nextDelay(pace: CommentGuard.Pace, reply: Boolean = false): Long =
+        adaptivePace?.nextDelayMs()
+            ?: if (reply) CommentGuard.replyDelayMs(pace) else CommentGuard.pageDelayMs(pace)
+
+    /** 每次正常返回后告诉自适应节奏；节奏变了记一行日志 */
+    private fun noteSuccess() {
+        val a = adaptivePace ?: return
+        if (a.recordSuccess()) {
+            LogFile.d(TAG, "自适应节奏：间隔 ${a.currentDelayMs()}ms，${a.streams()} 路（上限 ${a.maxStreams()} 路）")
+        }
+    }
+
+    /** 出现风控信号时告诉自适应节奏 */
+    private fun noteRisk() {
+        val a = adaptivePace ?: return
+        a.recordRisk()
+        LogFile.w(TAG, "自适应节奏：出现风控信号，放慢到 ${a.currentDelayMs()}ms，回到 ${a.streams()} 路（上限降到 ${a.maxStreams()} 路）")
+    }
+
     /** 多路并行时给请求排个队：任意两次请求（跨线程）之间至少隔 [minRequestGapMs]，避免两路同时打出去 */
     private suspend fun awaitRequestSlot() {
         val gap = minRequestGapMs
@@ -839,6 +937,12 @@ class DouyinCommentFetcher {
     companion object {
         private const val TAG = "DouyinCommentFetcher"
         private const val COMMENT_LIST_API = "https://www.douyin.com/aweme/v1/web/comment/list/"
+        /** 接口返回「空壳」（状态码正常却没有评论列表）时，原样重试几次 */
+        private const val EMPTY_SHELL_RETRIES = 2
+
+        /** 主评列表：接口说「还有更多」时，连续几页没有新评论 / 游标不前进才认定翻不动了 */
+        private const val MAX_STALLED_PAGES = 5
+        private const val MAX_CURSOR_STALLS = 3
         private const val COMMENT_REPLY_V2_API = "https://www.douyin.com/aweme/v2/web/comment/list/reply/"
         private const val MAX_MEDIA_BYTES = 15L * 1024 * 1024
 
