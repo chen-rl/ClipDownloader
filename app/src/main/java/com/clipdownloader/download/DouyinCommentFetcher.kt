@@ -122,6 +122,9 @@ class DouyinCommentFetcher {
         /** 每次向评论接口发出请求时回调（队列用它记下「上次请求时刻」，重启后也要隔够间隔） */
         onRequestSent: (() -> Unit)? = null,
         maxReplyRequestsThisSession: Int = Int.MAX_VALUE,
+        /** 只补回复的分片：只处理排在第 shard 份（共 shardCount 份）的楼层，见 [CommentArchiveQueue.Task.shard] */
+        shard: Int = 0,
+        shardCount: Int = 1,
         /** 多路并行时，这次任务的每个请求发出前，与「任意一次请求」至少隔这么久（0 = 不限） */
         minRequestGapMs: Long = 0L,
         /** 自适应节奏（后台补齐用）：请求间隔按风控信号动态调整；为空时按 [pace] 的固定间隔 */
@@ -393,8 +396,12 @@ class DouyinCommentFetcher {
                 // 主评阶段就被打断了：回复一条都没抓
                 riskTripped || networkError -> repliesPending = replyCandidates.isNotEmpty()
                 maxRepliesPerComment > 0 && maxReplyThreads > 0 -> {
-                    val selectedIds = CommentGuard.selectReplyThreads(replyCandidates, maxReplyThreads)
-                    if (selectedIds.size < replyCandidates.size) truncated = true
+                    val allSelected = CommentGuard.selectReplyThreads(replyCandidates, maxReplyThreads)
+                    if (allSelected.size < replyCandidates.size) truncated = true
+                    // 分片：这一路只管排在第 shard 份的楼层，其它份由别的路同时补
+                    val selectedIds = if (shardCount > 1) {
+                        allSelected.filterIndexed { i, _ -> CommentGuard.belongsToShard(i, shard, shardCount) }
+                    } else allSelected
                     val uifid = uifidOf(cookie)
                         ?: return@withContext FetchResult(null, error = "抖音网页身份缺少 uifid，请重新尝试")
                     var idx = 0
@@ -456,14 +463,16 @@ class DouyinCommentFetcher {
                 if (r.media.isEmpty()) r else r.copy(media = downloadCommentMedia(r.id, r.media))
             }
             val parsedAll: List<WorkComments.Comment> = if (mode == Phase.REPLIES) {
-                WorkComments.attachFetchedReplies(existing!!.comments, repliesByParent, doneThreadIds) { it.withMedia() }
+                // 只补回复：不在这一步合并。保存时会以磁盘上最新的档案为准重新合并（同一个作品可能有几路分片同时在补）
+                emptyList()
             } else {
                 WorkComments.attachReplies(parsedComments, repliesByParent, doneThreadIds) { it.withMedia() }
             }
 
             val incoming = if (mode == Phase.REPLIES) {
+                // 这里的 comments 不用（见第 4 步），只带走时间 / 截断 / 待补标记
                 existing!!.copy(
-                    comments = parsedAll,
+                    comments = emptyList(),
                     fetchedAt = System.currentTimeMillis(),
                     truncated = truncated,
                     repliesPending = repliesPending
@@ -488,8 +497,24 @@ class DouyinCommentFetcher {
             }
 
             // 4) 与旧档案按 ID 合并（保留历史已删评论与旧配图）后同时写 comments.json + comments.txt
-            val merged = WorkComments.merge(existing, incoming)
-            WorkComments.save(workDir, merged)
+            val merged = if (mode == Phase.REPLIES) {
+                // 同一个作品可能有几路分片同时在补回复：合并前重新读最新的档案，读—合并—写全程持有这个作品的锁。
+                // 回复的配图先在锁外下载好，不占着锁
+                val prepared = repliesByParent.mapValues { (_, reps) -> reps.withMedia() }
+                val latestIncoming = incoming
+                synchronized(workLock(cleanId)) {
+                    val latest = WorkComments.load(workDir) ?: existing!!
+                    val incoming2 = latest.copy(
+                        comments = WorkComments.attachFetchedReplies(latest.comments, prepared, doneThreadIds) { it },
+                        fetchedAt = latestIncoming.fetchedAt,
+                        truncated = latestIncoming.truncated,
+                        repliesPending = latestIncoming.repliesPending
+                    )
+                    WorkComments.merge(latest, incoming2).also { WorkComments.save(workDir, it) }
+                }
+            } else {
+                WorkComments.merge(existing, incoming).also { WorkComments.save(workDir, it) }
+            }
 
             LogFile.d(
                 TAG,
@@ -922,6 +947,11 @@ class DouyinCommentFetcher {
     companion object {
         private const val TAG = "DouyinCommentFetcher"
         private const val COMMENT_LIST_API = "https://www.douyin.com/aweme/v1/web/comment/list/"
+        /** 每个作品一把锁：几路分片同时给同一个作品补回复时，「读最新档案 → 合并 → 写回」不能交错 */
+        private val workLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        private fun workLock(awemeId: String): Any = workLocks.computeIfAbsent(awemeId) { Any() }
+
         /** 主评列表返回「空壳」（状态码正常却没有评论列表）时，原样重试几次（实测同一个作品重试还是空壳，只试一次） */
         private const val EMPTY_SHELL_RETRIES = 1
 

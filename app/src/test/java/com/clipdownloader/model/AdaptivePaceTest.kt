@@ -75,6 +75,18 @@ class AdaptivePaceTest {
     }
 
     @Test
+    fun shards_splitAllThreadsBetweenThem_withoutOverlapOrGap() {
+        val n = 7165
+        for (shardCount in listOf(1, 2, 3, 8)) {
+            val owners = (0 until shardCount).map { shard -> (0 until n).count { CommentGuard.belongsToShard(it, shard, shardCount) } }
+            assertEquals(n, owners.sum())                                   // 不多不少
+            assertEquals(owners.max(), owners.min() + (if (n % shardCount == 0) 0 else 1))   // 各份一样多（最多差 1）
+        }
+        // 不分片时全部归第 0 份
+        assertTrue((0 until n).all { CommentGuard.belongsToShard(it, 0, 1) })
+    }
+
+    @Test
     fun riskHalvesTheStreamCeiling_soItDoesNotClimbBack() {
         val p = CommentGuard.AdaptivePace(random = Random(2))
         repeat(400 + 160 * 6) { p.recordSuccess() }

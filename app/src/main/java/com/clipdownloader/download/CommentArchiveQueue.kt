@@ -51,8 +51,18 @@ class CommentArchiveQueue private constructor(context: Context) {
         val isBackfill: Boolean = false,
         /** 后台补齐任务的批次号：暂停 / 关闭开关时批次号加一，之前排队的补齐任务全部作废 */
         val backfillGen: Int = 0,
-        val activityRef: WeakReference<Activity>? = null
-    )
+        val activityRef: WeakReference<Activity>? = null,
+        /**
+         * 「只补回复」任务的分片：一个上万条评论的作品有几千个楼要逐个请求，
+         * 只剩它一个没补完时，把它的楼层拆给几路同时补（见 [CommentBackfill]）。[shardCount] > 1 时这是第 [shard] 份
+         */
+        val shard: Int = 0,
+        val shardCount: Int = 1
+    ) {
+        /** 是否必须独占这个作品：主评 / 一次抓全必须独占，分片的「只补回复」任务之间可以并行 */
+        val exclusive: Boolean
+            get() = phase != DouyinCommentFetcher.Phase.REPLIES || shardCount <= 1
+    }
 
     /** 单个作品的当前队列状态（供作品详情页实时渲染） */
     data class WorkState(
@@ -149,19 +159,24 @@ class CommentArchiveQueue private constructor(context: Context) {
             return msg
         }
         synchronized(lock) {
-            if (running.any { it.task.workToken == task.workToken || it.task.awemeId == task.awemeId }) {
+            // 同一个作品：必须独占的任务（主评 / 一次抓全）不能和它的任何任务同时跑；
+            // 分片补回复的任务之间可以并行，但同一份分片不重复排队
+            fun conflictsWith(other: Task): Boolean =
+                (other.workToken == task.workToken || other.awemeId == task.awemeId) &&
+                    (task.exclusive || other.exclusive || other.shard == task.shard)
+            if (running.any { conflictsWith(it.task) }) {
                 return "正在拉取该作品评论"
             }
-            val dupIdx = pending.indexOfFirst { it.workToken == task.workToken || it.awemeId == task.awemeId }
-            if (dupIdx >= 0) {
+            if (pending.any { conflictsWith(it) }) {
                 // 点了正在后台排队补齐的作品（手动拉取 / 切到它的「评论」页）：用新任务顶替——
-                // 提到队首、一次抓全、常规节奏，不用等后台慢慢排到它
+                // 撤掉它排着的后台任务（可能有好几份分片），换成提到队首、一次抓全、常规节奏的这一个
                 if (!task.isBackfill) {
-                    val existing = pending.removeAt(dupIdx)
+                    val first = pending.first { it.workToken == task.workToken || it.awemeId == task.awemeId }
+                    pending.removeAll { it.workToken == task.workToken || it.awemeId == task.awemeId }
                     pending.addFirst(
                         task.copy(
-                            workTitle = task.workTitle.ifBlank { existing.workTitle },
-                            workAuthor = task.workAuthor.ifBlank { existing.workAuthor }
+                            workTitle = task.workTitle.ifBlank { first.workTitle },
+                            workAuthor = task.workAuthor.ifBlank { first.workAuthor }
                         )
                     )
                     wakeSignal.tryEmit(Unit)
@@ -211,6 +226,9 @@ class CommentArchiveQueue private constructor(context: Context) {
         if (removed > 0) notifyStateChanged()
         return removed
     }
+
+    /** 现在允许几路并行（自适应节奏会变） */
+    fun currentParallelism(): Int = parallelism()
 
     /** 后台补齐当前的状态文案（界面显示用）；空串 = 没有在等什么 */
     fun backfillStatusText(): String {
@@ -410,6 +428,8 @@ class CommentArchiveQueue private constructor(context: Context) {
                         maxRepliesPerComment = CommentGuard.maxRepliesPerThread(limit),
                         maxReplyThreads = CommentGuard.maxReplyThreads(limit),
                         phase = task.phase,
+                        shard = task.shard,
+                        shardCount = task.shardCount,
                         pace = pace,
                         activity = task.activityRef?.get(),
                         circuitBreaker = circuitBreaker,

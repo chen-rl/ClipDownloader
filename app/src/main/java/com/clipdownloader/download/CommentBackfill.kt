@@ -168,6 +168,7 @@ class CommentBackfill private constructor(context: Context) {
             if (ID_REGEX.matches(id)) idByToken[downloadManager.workMarkerOf(Platform.DOUYIN, id)] = id
         }
         val meta = HashMap<String, Pair<LibraryWorks.Work, String>>()
+        val threadsByToken = HashMap<String, Int>()
         val items = ArrayList<CommentBackfillPlan.Item>()
         var unlinked = 0
         val registry = com.clipdownloader.util.WorkIdRegistry.get(appContext)
@@ -187,6 +188,7 @@ class CommentBackfill private constructor(context: Context) {
             // 只读摘要文件（comments.summary），不解析动辄几 MB 的完整档案
             val s = WorkComments.quickSummary(File(w.dir))
             meta[w.token] = w to id
+            threadsByToken[w.token] = s.pendingThreads
             items.add(
                 CommentBackfillPlan.Item(
                     token = w.token,
@@ -237,21 +239,35 @@ class CommentBackfill private constructor(context: Context) {
         val tokens = if (mainPhase) plan.mainTokens else plan.replyTokens
         val phase = if (mainPhase) DouyinCommentFetcher.Phase.MAIN else DouyinCommentFetcher.Phase.REPLIES
         var enqueued = 0
+        // 待补的作品比并行路数少时，把一个作品的楼层拆给几路同时补：
+        // 一个上万条评论的作品有几千个楼要逐个请求，只剩它一个时，否则 8 路里只能用到 1 路
+        val streams = queue.currentParallelism()
+        val budget = CommentGuard.BACKFILL_REPLY_REQUESTS_PER_SESSION
         for (token in tokens) {
             val (w, id) = meta[token] ?: continue
-            queue.enqueue(
-                CommentArchiveQueue.Task(
-                    awemeId = id,
-                    workToken = token,
-                    workDir = File(w.dir),
-                    workTitle = w.title,
-                    workAuthor = w.author,
-                    isAuto = true,
-                    phase = phase,
-                    isBackfill = true
+            val shards = if (mainPhase) {
+                1
+            } else {
+                val spare = (streams - tokens.size + 1).coerceAtLeast(1)
+                minOf(spare, ((threadsByToken[token] ?: 0) + budget - 1) / budget).coerceAtLeast(1)
+            }
+            for (shard in 0 until shards) {
+                queue.enqueue(
+                    CommentArchiveQueue.Task(
+                        awemeId = id,
+                        workToken = token,
+                        workDir = File(w.dir),
+                        workTitle = w.title,
+                        workAuthor = w.author,
+                        isAuto = true,
+                        phase = phase,
+                        isBackfill = true,
+                        shard = shard,
+                        shardCount = shards
+                    )
                 )
-            )
-            enqueued++
+                enqueued++
+            }
         }
         LogFile.d(TAG, "本次入队 $enqueued 个")
     }

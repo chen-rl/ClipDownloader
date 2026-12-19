@@ -177,6 +177,13 @@ object CommentGuard {
         Pace.ADAPTIVE -> jitterMs(ADAPTIVE_WORK_GAP_MIN_MS, ADAPTIVE_WORK_GAP_MAX_MS, random)
     }
 
+    /**
+     * 分片：排好序的第 [index] 个候选楼层是否归第 [shard] 份（共 [shardCount] 份）。
+     * 每个楼层恰好属于一份，各份合起来正好是全部——一个上万条评论的作品才能让几路同时补
+     */
+    fun belongsToShard(index: Int, shard: Int, shardCount: Int): Boolean =
+        shardCount <= 1 || index % shardCount == shard
+
     /** 「不限制」的取值：主评、展开楼数、每楼回复数都不设上限，抖音给多少存多少 */
     const val LIMIT_ALL: Int = 0
 
@@ -194,7 +201,7 @@ object CommentGuard {
      */
     const val BACKFILL_MAIN_PAGES_PER_SESSION = 60
     // 一个上万条评论的作品有几千个楼要展开：额度太小就要分几十轮，每轮结束都要把十几 MB 的档案重写一遍
-    const val BACKFILL_REPLY_REQUESTS_PER_SESSION = 300
+    const val BACKFILL_REPLY_REQUESTS_PER_SESSION = 400
 
     /**
      * 根据主评上限给出每个作品最多展开多少个「有回复的楼层」，防止爆款单作品发出上百次 reply 请求；
