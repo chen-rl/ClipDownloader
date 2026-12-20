@@ -86,23 +86,6 @@ class CommentGuardTest {
     }
 
     @Test
-    fun fastPace_staysWithinBounds_andIsNotFasterThanTheNormalPace() {
-        val rng = Random(11)
-        repeat(60) {
-            val page = CommentGuard.pageDelayMs(CommentGuard.Pace.BACKFILL_FAST, rng)
-            val reply = CommentGuard.replyDelayMs(CommentGuard.Pace.BACKFILL_FAST, rng)
-            val gap = CommentGuard.workGapMs(CommentGuard.Pace.BACKFILL_FAST, rng)
-            assertTrue(page in CommentGuard.BACKFILL_FAST_PAGE_DELAY_MIN_MS..CommentGuard.BACKFILL_FAST_PAGE_DELAY_MAX_MS)
-            assertTrue(reply in CommentGuard.BACKFILL_FAST_REPLY_DELAY_MIN_MS..CommentGuard.BACKFILL_FAST_REPLY_DELAY_MAX_MS)
-            assertTrue(gap in CommentGuard.BACKFILL_FAST_WORK_GAP_MIN_MS..CommentGuard.BACKFILL_FAST_WORK_GAP_MAX_MS)
-        }
-        // 快档仍是一次一个请求的串行节奏：每个下限都不低于常规节奏（手动更新评论用的那档）
-        assertTrue(CommentGuard.BACKFILL_FAST_PAGE_DELAY_MIN_MS >= CommentGuard.PAGE_DELAY_MIN_MS)
-        assertTrue(CommentGuard.BACKFILL_FAST_REPLY_DELAY_MIN_MS >= CommentGuard.REPLY_DELAY_MIN_MS)
-        assertTrue(CommentGuard.BACKFILL_FAST_WORK_GAP_MIN_MS >= CommentGuard.WORK_GAP_MIN_MS)
-    }
-
-    @Test
     fun limits_unlimitedWhenSetToAll() {
         assertEquals(Int.MAX_VALUE, CommentGuard.maxReplyThreads(CommentGuard.LIMIT_ALL))
         assertEquals(Int.MAX_VALUE, CommentGuard.maxRepliesPerThread(CommentGuard.LIMIT_ALL))

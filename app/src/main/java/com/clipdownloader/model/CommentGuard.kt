@@ -38,36 +38,28 @@ object CommentGuard {
     const val BACKFILL_WORK_GAP_MIN_MS = 20_000L
     const val BACKFILL_WORK_GAP_MAX_MS = 40_000L
 
-    // ---- 后台补齐「快档」节奏（毫秒）：仍然串行、一次一个请求、随机间隔，只是等得短一些。
-    //      稳档有 894 次请求零风控的长跑数据；快档是否同样安全以实测为准，没测干净不默认开启 ----
-
-    const val BACKFILL_FAST_PAGE_DELAY_MIN_MS = 1000L
-    const val BACKFILL_FAST_PAGE_DELAY_MAX_MS = 2000L
-    const val BACKFILL_FAST_REPLY_DELAY_MIN_MS = 700L
-    const val BACKFILL_FAST_REPLY_DELAY_MAX_MS = 1400L
-    const val BACKFILL_FAST_WORK_GAP_MIN_MS = 6_000L
-    const val BACKFILL_FAST_WORK_GAP_MAX_MS = 12_000L
-
-    // ---- 并行（实验性，默认关闭）：只有后台补齐任务可以两路同时跑，用户手动触发的任务永远独占。
-    //      每一路各自保持自己的请求节奏，另外跨线程的任意两次请求之间至少隔一道最小间隔 ----
-
-    /** 最多几路并行 */
-    const val MAX_PARALLEL = 2
-
-    /** 并行时跨线程任意两次请求之间的最小间隔 */
-    const val PARALLEL_MIN_REQUEST_GAP_MS = 800L
-
     // ---- 自适应节奏：不写死一个「安全速度」，而是从较慢起步、连续不出风控信号就逐档提速，一出信号立刻大幅放慢。
     //      真实的速度上限由实测得到，而不是靠猜 ----
 
     /** 起步间隔 */
     const val ADAPTIVE_START_DELAY_MS = 400L
-    /** 提速的下限（加上约 0.3 秒的请求耗时，单路大约每秒 2 次） */
+    /** 单路最快请求间隔的下限（加上约 0.3 秒的请求耗时，单路大约每秒 2 次） */
     const val ADAPTIVE_MIN_DELAY_MS = 150L
     /** 放慢的上限 */
     const val ADAPTIVE_MAX_DELAY_MS = 4000L
     /** 连续多少次正常返回就提速一档 */
     const val ADAPTIVE_SPEEDUP_EVERY = 80
+
+    // 设置里「补齐速度 → 细项」的可选项。默认值就是实测两万多轮请求零风控的那一组：
+    // 最多 8 路、单路最快 150 毫秒、每连续 80 次正常返回提一档
+    /** 「最多同时几路」的可选项 */
+    val BACKFILL_STREAM_OPTIONS = listOf(1, 2, 4, 6, 8)
+
+    /** 「单路最快请求间隔」的可选项（毫秒） */
+    val BACKFILL_MIN_DELAY_OPTIONS = listOf(150L, 400L)
+
+    /** 「提速前的观察期」的可选项：每连续多少次正常返回才提一档 */
+    val BACKFILL_SPEEDUP_OPTIONS = listOf(80, 300)
     /** 每次提速到原来的 4/5 */
     const val ADAPTIVE_SPEEDUP_NUM = 4
     const val ADAPTIVE_SPEEDUP_DEN = 5
@@ -75,7 +67,7 @@ object CommentGuard {
     const val ADAPTIVE_RISK_FACTOR = 4
     /** 已经到最快间隔后，再连续多少次正常返回就多开一路（每多开一路都要再稳这么久） */
     const val ADAPTIVE_SECOND_STREAM_AFTER = 160
-    /** 自适应最多开到几路。出过风控信号后，这个上限会减半，不再反复去撞 */
+    /** 自适应默认最多开到几路（设置里可以调小）。出过风控信号后，上限还会减半，不再反复去撞 */
     const val ADAPTIVE_MAX_STREAMS = 8
     /** 自适应时两个作品之间的停顿 */
     const val ADAPTIVE_WORK_GAP_MIN_MS = 500L
@@ -126,8 +118,6 @@ object CommentGuard {
         NORMAL,
         /** 后台补齐全部作品（稳档，默认）：更慢，作品之间停得更久 */
         BACKFILL,
-        /** 后台补齐的快档：仍然串行、随机间隔，只是等得短。是否同样安全以实测为准 */
-        BACKFILL_FAST,
         /** 自适应：请求间隔由 [AdaptivePace] 按风控信号动态决定，这里只管作品之间的短停顿 */
         ADAPTIVE
     }
@@ -156,7 +146,6 @@ object CommentGuard {
     fun pageDelayMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
         Pace.NORMAL -> jitterMs(PAGE_DELAY_MIN_MS, PAGE_DELAY_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_PAGE_DELAY_MIN_MS, BACKFILL_PAGE_DELAY_MAX_MS, random)
-        Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_PAGE_DELAY_MIN_MS, BACKFILL_FAST_PAGE_DELAY_MAX_MS, random)
         // 自适应时请求间隔由 AdaptivePace 决定，这里只是兜底值
         Pace.ADAPTIVE -> jitterMs(ADAPTIVE_MIN_DELAY_MS, ADAPTIVE_START_DELAY_MS, random)
     }
@@ -165,7 +154,6 @@ object CommentGuard {
     fun replyDelayMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
         Pace.NORMAL -> jitterMs(REPLY_DELAY_MIN_MS, REPLY_DELAY_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_REPLY_DELAY_MIN_MS, BACKFILL_REPLY_DELAY_MAX_MS, random)
-        Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_REPLY_DELAY_MIN_MS, BACKFILL_FAST_REPLY_DELAY_MAX_MS, random)
         Pace.ADAPTIVE -> jitterMs(ADAPTIVE_MIN_DELAY_MS, ADAPTIVE_START_DELAY_MS, random)
     }
 
@@ -173,7 +161,6 @@ object CommentGuard {
     fun workGapMs(pace: Pace, random: Random = Random.Default): Long = when (pace) {
         Pace.NORMAL -> jitterMs(WORK_GAP_MIN_MS, WORK_GAP_MAX_MS, random)
         Pace.BACKFILL -> jitterMs(BACKFILL_WORK_GAP_MIN_MS, BACKFILL_WORK_GAP_MAX_MS, random)
-        Pace.BACKFILL_FAST -> jitterMs(BACKFILL_FAST_WORK_GAP_MIN_MS, BACKFILL_FAST_WORK_GAP_MAX_MS, random)
         Pace.ADAPTIVE -> jitterMs(ADAPTIVE_WORK_GAP_MIN_MS, ADAPTIVE_WORK_GAP_MAX_MS, random)
     }
 
@@ -267,16 +254,26 @@ object CommentGuard {
      *   并把路数上限砍一半（这次是在这个速度上出的问题，之后不再爬回去），再重新往上爬。
      */
     class AdaptivePace(
-        private val startDelayMs: Long = ADAPTIVE_START_DELAY_MS,
-        private val minDelayMs: Long = ADAPTIVE_MIN_DELAY_MS,
+        startDelayMs: Long = ADAPTIVE_START_DELAY_MS,
+        minDelayMs: Long = ADAPTIVE_MIN_DELAY_MS,
         private val maxDelayMs: Long = ADAPTIVE_MAX_DELAY_MS,
         private val random: Random = Random.Default
     ) {
         private var delayMs = startDelayMs
+        /** 单路最快请求间隔（设置里可调） */
+        private var floorMs = minDelayMs
+        /** 每连续多少次正常返回才提一档（设置里可调） */
+        private var speedUpEvery = ADAPTIVE_SPEEDUP_EVERY
+        /** 设置里允许的最多路数 */
+        private var userMaxStreams = ADAPTIVE_MAX_STREAMS
+        /** 出过风控信号后减半的上限 */
+        private var learnedMaxStreams = ADAPTIVE_MAX_STREAMS
         private var cleanStreak = 0
         private var cleanAtFloor = 0
         private var streams = 1
-        private var maxStreams = ADAPTIVE_MAX_STREAMS
+
+        /** 实际生效的最多路数：用户设的上限和「出过信号后减半」的上限取小 */
+        private fun ceiling(): Int = maxOf(1, minOf(userMaxStreams, learnedMaxStreams))
 
         /** 当前的目标间隔（毫秒，不含抖动） */
         @Synchronized
@@ -286,9 +283,25 @@ object CommentGuard {
         @Synchronized
         fun streams(): Int = streams
 
-        /** 最多允许开到几路（出过风控信号后会降低） */
+        /** 最多允许开到几路（用户设的上限；出过风控信号后会降低） */
         @Synchronized
-        fun maxStreams(): Int = maxStreams
+        fun maxStreams(): Int = ceiling()
+
+        /**
+         * 用户改了设置：单路最快间隔、最多几路、提速前的观察期。立刻生效，
+         * 已经开着的那几路如果超过了新上限，会退回到上限以内
+         */
+        @Synchronized
+        fun reconfigure(minDelayMs: Long, maxStreams: Int, speedUpEvery: Int) {
+            floorMs = minDelayMs.coerceIn(ADAPTIVE_MIN_DELAY_MS, ADAPTIVE_MAX_DELAY_MS)
+            userMaxStreams = maxStreams.coerceAtLeast(1)
+            this.speedUpEvery = speedUpEvery.coerceAtLeast(20)
+            if (delayMs < floorMs) delayMs = floorMs
+            if (streams > ceiling()) {
+                streams = ceiling()
+                cleanAtFloor = 0
+            }
+        }
 
         /** 下一次请求前等多久：目标间隔 ±20% 抖动 */
         fun nextDelayMs(): Long {
@@ -300,16 +313,16 @@ object CommentGuard {
         @Synchronized
         fun recordSuccess(): Boolean {
             cleanStreak++
-            if (cleanStreak < ADAPTIVE_SPEEDUP_EVERY) return false
+            if (cleanStreak < speedUpEvery) return false
             cleanStreak = 0
-            if (delayMs > minDelayMs) {
-                delayMs = maxOf(minDelayMs, delayMs * ADAPTIVE_SPEEDUP_NUM / ADAPTIVE_SPEEDUP_DEN)
+            if (delayMs > floorMs) {
+                delayMs = maxOf(floorMs, delayMs * ADAPTIVE_SPEEDUP_NUM / ADAPTIVE_SPEEDUP_DEN)
                 cleanAtFloor = 0
                 return true
             }
             // 已经到最快间隔：每再稳一阵子就多开一路
-            cleanAtFloor += ADAPTIVE_SPEEDUP_EVERY
-            if (cleanAtFloor >= ADAPTIVE_SECOND_STREAM_AFTER && streams < maxStreams) {
+            cleanAtFloor += speedUpEvery
+            if (cleanAtFloor >= ADAPTIVE_SECOND_STREAM_AFTER && streams < ceiling()) {
                 streams++
                 cleanAtFloor = 0
                 return true
@@ -323,7 +336,7 @@ object CommentGuard {
             cleanStreak = 0
             cleanAtFloor = 0
             streams = 1
-            maxStreams = maxOf(1, maxStreams / 2)
+            learnedMaxStreams = maxOf(1, learnedMaxStreams / 2)
             val before = delayMs
             delayMs = minOf(maxDelayMs, delayMs * ADAPTIVE_RISK_FACTOR)
             return delayMs != before

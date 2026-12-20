@@ -1690,6 +1690,7 @@ class MainActivity : AppCompatActivity() {
     private val backfillRender = Runnable {
         backfillRenderPosted = false
         renderBackfill()
+        refreshPaceStatus()
     }
 
     private fun scheduleBackfillRender() {
@@ -1757,6 +1758,43 @@ class MainActivity : AppCompatActivity() {
             }
         }
         refreshCommentBatterySummary()
+        refreshSpeedSettings()
+    }
+
+    /** 设置页「补齐速度」和自适应细项的文字 */
+    private fun refreshSpeedSettings() {
+        if (!::binding.isInitialized) return
+        val s = binding.viewSettings
+        val adaptive = prefs.getCommentBackfillSpeed() == PreferencesManager.BACKFILL_SPEED_ADAPTIVE
+        s.tvCommentSpeed.text = if (adaptive) {
+            "自适应：从慢起步，连续不出风控信号就自动提速（推荐）"
+        } else {
+            "稳：固定慢速，一次一个请求，作品之间停 20–40 秒"
+        }
+        s.layoutCommentSpeedFine.visibility = if (adaptive) View.VISIBLE else View.GONE
+        if (!adaptive) return
+        val streams = prefs.getCommentBackfillMaxStreams()
+        s.tvCommentStreams.text = "最多 $streams 路" + when {
+            streams == 1 -> "（等于串行）"
+            streams == 8 -> "（实测用的就是它）"
+            else -> "（比实测保守）"
+        }
+        val delay = prefs.getCommentBackfillMinDelayMs()
+        s.tvCommentMinDelay.text = "$delay 毫秒" + if (delay == 150L) "（标准：每路约每秒 2 次）" else "（保守：每一路大约慢一半）"
+        val every = prefs.getCommentBackfillSpeedUpEvery()
+        s.tvCommentSpeedup.text = "每连续 $every 次正常返回提一档" + if (every == 80) "（标准）" else "（谨慎：爬升慢得多）"
+        refreshPaceStatus()
+    }
+
+    /** 设置页「当前节奏」：现在几路、间隔多少、本次发了多少请求、出没出过风控信号 */
+    private fun refreshPaceStatus() {
+        if (!::binding.isInitialized) return
+        val v = binding.viewSettings
+        if (v.layoutCommentSpeedFine.visibility != View.VISIBLE) return
+        val st = com.clipdownloader.download.CommentArchiveQueue.get(this).paceStatus()
+        val pace = if (!st.adaptive) "稳档，串行" else "${st.streams} 路（最多 ${st.maxStreams} 路），单路间隔约 ${st.delayMs} 毫秒"
+        v.tvCommentPaceStatus.text = "当前：$pace · 本次已发 ${st.requests} 次请求 · " +
+            (if (st.riskSignals > 0) "出现过 ${st.riskSignals} 次风控信号" else "没有出现风控信号")
     }
 
     /** 设置页「熄屏时也继续补齐」的状态说明 */
@@ -2108,6 +2146,60 @@ class MainActivity : AppCompatActivity() {
 
         // 熄屏时继续补齐：手机熄屏久了系统会限制后台联网，请用户允许本应用「不受电池优化影响」
         s.layoutCommentBattery.setOnClickListener { requestIgnoreBatteryOptimizations() }
+
+        // 补齐速度：稳 / 自适应，以及自适应的三个细项（最多几路、单路最快间隔、观察期）。
+        // 默认值就是实测两万多轮请求零风控的那一组；往保守调只是慢一些
+        fun pick(title: String, labels: List<String>, current: Int, onPick: (Int) -> Unit) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(labels.toTypedArray(), current) { dialog, which ->
+                    onPick(which)
+                    refreshSpeedSettings()
+                    dialog.dismiss()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+        val speedOptions = intArrayOf(
+            PreferencesManager.BACKFILL_SPEED_STEADY, PreferencesManager.BACKFILL_SPEED_ADAPTIVE
+        )
+        s.layoutCommentSpeed.setOnClickListener {
+            pick(
+                "补齐速度",
+                listOf(
+                    "稳：固定慢速，一次一个请求，作品之间停 20–40 秒（10 万条评论约 39 小时）",
+                    "自适应：从慢起步，连续不出风控信号就自动提速到最多 8 路（10 万条评论约 1 个半小时）"
+                ),
+                speedOptions.indexOf(prefs.getCommentBackfillSpeed()).let { if (it >= 0) it else 1 }
+            ) { which ->
+                prefs.setCommentBackfillSpeed(speedOptions[which])
+                commentBackfill?.refresh()
+            }
+        }
+        s.layoutCommentStreams.setOnClickListener {
+            val opts = com.clipdownloader.model.CommentGuard.BACKFILL_STREAM_OPTIONS
+            pick(
+                "自适应最多同时几路",
+                opts.map { if (it == 1) "1 路（等于串行）" else if (it == 8) "8 路（实测用的就是它）" else "$it 路" },
+                opts.indexOf(prefs.getCommentBackfillMaxStreams()).let { if (it >= 0) it else opts.lastIndex }
+            ) { which -> prefs.setCommentBackfillMaxStreams(opts[which]) }
+        }
+        s.layoutCommentMinDelay.setOnClickListener {
+            val opts = com.clipdownloader.model.CommentGuard.BACKFILL_MIN_DELAY_OPTIONS
+            pick(
+                "单路最快请求间隔",
+                opts.map { if (it == 150L) "150 毫秒（标准，实测用的就是它）" else "$it 毫秒（保守，每一路大约慢一半）" },
+                opts.indexOf(prefs.getCommentBackfillMinDelayMs()).let { if (it >= 0) it else 0 }
+            ) { which -> prefs.setCommentBackfillMinDelayMs(opts[which]) }
+        }
+        s.layoutCommentSpeedup.setOnClickListener {
+            val opts = com.clipdownloader.model.CommentGuard.BACKFILL_SPEEDUP_OPTIONS
+            pick(
+                "提速前的观察期",
+                opts.map { if (it == 80) "每连续 80 次正常返回提一档（标准）" else "每连续 $it 次才提一档（谨慎，爬到最快要慢得多）" },
+                opts.indexOf(prefs.getCommentBackfillSpeedUpEvery()).let { if (it >= 0) it else 0 }
+            ) { which -> prefs.setCommentBackfillSpeedUpEvery(opts[which]) }
+        }
         fun refreshCommentLimitSummary() {
             val lim = prefs.getCommentLimit()
             val rep = com.clipdownloader.model.CommentGuard.maxRepliesPerThread(lim)

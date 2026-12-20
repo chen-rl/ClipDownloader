@@ -117,6 +117,10 @@ class CommentArchiveQueue private constructor(context: Context) {
     /** 自适应节奏：后台补齐用它时，请求间隔和并行路数按风控信号动态调整 */
     private val adaptivePace = CommentGuard.AdaptivePace()
 
+    /** 本次进程内发出的评论请求数 / 出现的风控信号数（设置页「当前节奏」显示用） */
+    private val requestCount = java.util.concurrent.atomic.AtomicInteger()
+    private val riskSignalCount = java.util.concurrent.atomic.AtomicInteger()
+
     /** 后台补齐因网络异常暂停到的时刻（elapsedRealtime 毫秒） */
     @Volatile private var backfillSuspendUntilElapsed = 0L
 
@@ -153,6 +157,7 @@ class CommentArchiveQueue private constructor(context: Context) {
      */
     fun enqueue(task: Task): String? {
         if (task.awemeId.isBlank()) return "缺少抖音作品 ID"
+        syncAdaptiveConfig()
         if (task.isAuto && circuitBreaker.isInCooldown()) {
             val msg = circuitBreaker.cooldownSummary()
             LogFile.w(TAG, "跳过自动抓评（熔断冷却中）aweme=${task.awemeId}：$msg")
@@ -259,7 +264,6 @@ class CommentArchiveQueue private constructor(context: Context) {
     private fun paceOf(task: Task): CommentGuard.Pace = when {
         !task.isBackfill -> CommentGuard.Pace.NORMAL
         adaptiveOn() -> CommentGuard.Pace.ADAPTIVE
-        prefs.isCommentBackfillFast() -> CommentGuard.Pace.BACKFILL_FAST
         else -> CommentGuard.Pace.BACKFILL
     }
 
@@ -300,13 +304,48 @@ class CommentArchiveQueue private constructor(context: Context) {
         completionListeners.remove(listener)
     }
 
-    /** 同时最多几个工作线程：用户任务永远独占，只有后台补齐任务可以并行（默认 1 = 串行） */
-    private fun parallelism(): Int =
-        if (adaptiveOn()) adaptivePace.streams()
-        else prefs.getCommentBackfillParallel().coerceIn(1, CommentGuard.MAX_PARALLEL)
+    /**
+     * 同时最多几个工作线程：用户任务永远独占，只有后台补齐任务可以并行。
+     * 「稳」档是串行（1）；自适应按它当前爬到的路数
+     */
+    private fun parallelism(): Int = if (adaptiveOn()) adaptivePace.streams() else 1
 
     /** 后台补齐是否用自适应节奏 */
-    private fun adaptiveOn(): Boolean = prefs.isCommentBackfillAdaptive()
+    private fun adaptiveOn(): Boolean =
+        prefs.getCommentBackfillSpeed() == PreferencesManager.BACKFILL_SPEED_ADAPTIVE
+
+    /** 把设置里的细项（单路最快间隔 / 最多几路 / 观察期）同步给自适应节奏；每次入队时调一次，很便宜 */
+    private fun syncAdaptiveConfig() {
+        adaptivePace.reconfigure(
+            minDelayMs = prefs.getCommentBackfillMinDelayMs(),
+            maxStreams = prefs.getCommentBackfillMaxStreams(),
+            speedUpEvery = prefs.getCommentBackfillSpeedUpEvery()
+        )
+    }
+
+    /** 当前节奏（设置页「当前节奏」显示用）：现在几路、间隔多少、本次进程发了多少请求、出过几次风控信号 */
+    data class PaceStatus(
+        val adaptive: Boolean,
+        val streams: Int,
+        val maxStreams: Int,
+        val delayMs: Long,
+        val requests: Int,
+        val riskSignals: Int
+    )
+
+    fun paceStatus(): PaceStatus {
+        // 用户刚改过细项、还没等到下一次入队：先同步一次，界面上立刻能看到
+        syncAdaptiveConfig()
+        val on = adaptiveOn()
+        return PaceStatus(
+            adaptive = on,
+            streams = if (on) adaptivePace.streams() else 1,
+            maxStreams = if (on) adaptivePace.maxStreams() else 1,
+            delayMs = if (on) adaptivePace.currentDelayMs() else 0L,
+            requests = requestCount.get(),
+            riskSignals = riskSignalCount.get()
+        )
+    }
 
     private fun startWorkerLocked() {
         workerCount++
@@ -433,17 +472,18 @@ class CommentArchiveQueue private constructor(context: Context) {
                         pace = pace,
                         activity = task.activityRef?.get(),
                         circuitBreaker = circuitBreaker,
-                        onRequestSent = { prefs.setCommentLastRequestAt(System.currentTimeMillis()) },
+                        onRequestSent = {
+                            prefs.setCommentLastRequestAt(System.currentTimeMillis())
+                            requestCount.incrementAndGet()
+                        },
+                        onRiskSignal = { riskSignalCount.incrementAndGet() },
                         // 后台补齐只补回复的一轮有额度：评论多的作品分几轮补，不长时间占着队列
                         maxReplyRequestsThisSession = if (task.isBackfill) {
                             CommentGuard.BACKFILL_REPLY_REQUESTS_PER_SESSION
                         } else Int.MAX_VALUE,
                         // 多路并行时，跨线程的任意两次请求之间至少隔这么久（串行时不限）
-                        minRequestGapMs = when {
-                            task.isBackfill && adaptiveOn() -> CommentGuard.ADAPTIVE_MIN_REQUEST_GAP_MS
-                            parallelism() > 1 -> CommentGuard.PARALLEL_MIN_REQUEST_GAP_MS
-                            else -> 0L
-                        },
+                        // 多路并行时，跨线程的任意两次请求之间至少隔这么久（串行时不限）
+                        minRequestGapMs = if (task.isBackfill && adaptiveOn()) CommentGuard.ADAPTIVE_MIN_REQUEST_GAP_MS else 0L,
                         adaptive = if (task.isBackfill && adaptiveOn()) adaptivePace else null,
                         onProgress = { msg ->
                             run.progress = prefix + msg

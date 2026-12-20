@@ -87,6 +87,57 @@ class AdaptivePaceTest {
     }
 
     @Test
+    fun reconfigure_appliesUserLimitsImmediately() {
+        val p = CommentGuard.AdaptivePace(random = Random(5))
+        repeat(400 + 160 * 7) { p.recordSuccess() }
+        assertEquals(8, p.streams())
+        assertEquals(150L, p.currentDelayMs())
+
+        // 用户把最多路数调成 3：已经开着的路立刻退回到 3，之后最多到 3
+        p.reconfigure(minDelayMs = 150L, maxStreams = 3, speedUpEvery = 80)
+        assertEquals(3, p.streams())
+        assertEquals(3, p.maxStreams())
+        repeat(400 + 160 * 10) { p.recordSuccess() }
+        assertEquals(3, p.streams())
+
+        // 间隔下限调大到 400：当前间隔立刻抬上去，之后不会比它更快
+        p.reconfigure(minDelayMs = 400L, maxStreams = 8, speedUpEvery = 80)
+        assertEquals(400L, p.currentDelayMs())
+        repeat(400 + 160 * 10) { p.recordSuccess() }
+        assertEquals(400L, p.currentDelayMs())
+    }
+
+    @Test
+    fun reconfigure_longerObservationWindow_slowsDownTheRamp() {
+        val slow = CommentGuard.AdaptivePace(random = Random(8))
+        slow.reconfigure(minDelayMs = 150L, maxStreams = 8, speedUpEvery = 300)
+        // 观察期 300：前 299 次正常返回一档都不提
+        repeat(299) { assertFalse(slow.recordSuccess()) }
+        assertEquals(400L, slow.currentDelayMs())
+        assertTrue(slow.recordSuccess())
+        assertEquals(320L, slow.currentDelayMs())
+
+        val normal = CommentGuard.AdaptivePace(random = Random(8))
+        repeat(79) { assertFalse(normal.recordSuccess()) }
+        assertTrue(normal.recordSuccess())
+        assertEquals(320L, normal.currentDelayMs())
+    }
+
+    @Test
+    fun userCeilingAndLearnedCeiling_bothApply() {
+        val p = CommentGuard.AdaptivePace(random = Random(6))
+        p.reconfigure(minDelayMs = 150L, maxStreams = 4, speedUpEvery = 80)
+        repeat(400 + 160 * 10) { p.recordSuccess() }
+        assertEquals(4, p.streams())
+        p.recordRisk()                                    // 出过信号：学到的上限 8 → 4，和用户上限取小仍是 4
+        assertEquals(4, p.maxStreams())
+        p.recordRisk()                                    // 再出：4 → 2
+        assertEquals(2, p.maxStreams())
+        repeat(400 + 160 * 10) { p.recordSuccess() }
+        assertEquals(2, p.streams())
+    }
+
+    @Test
     fun riskHalvesTheStreamCeiling_soItDoesNotClimbBack() {
         val p = CommentGuard.AdaptivePace(random = Random(2))
         repeat(400 + 160 * 6) { p.recordSuccess() }

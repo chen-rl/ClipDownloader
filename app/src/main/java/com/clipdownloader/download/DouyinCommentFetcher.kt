@@ -125,6 +125,8 @@ class DouyinCommentFetcher {
         /** 只补回复的分片：只处理排在第 shard 份（共 shardCount 份）的楼层，见 [CommentArchiveQueue.Task.shard] */
         shard: Int = 0,
         shardCount: Int = 1,
+        /** 每出现一次风控信号（403 / 429 / 空体 / status 非 0）时回调（队列用来计数、给界面显示） */
+        onRiskSignal: (() -> Unit)? = null,
         /** 多路并行时，这次任务的每个请求发出前，与「任意一次请求」至少隔这么久（0 = 不限） */
         minRequestGapMs: Long = 0L,
         /** 自适应节奏（后台补齐用）：请求间隔按风控信号动态调整；为空时按 [pace] 的固定间隔 */
@@ -133,6 +135,7 @@ class DouyinCommentFetcher {
         this@DouyinCommentFetcher.onRequestSent = onRequestSent
         this@DouyinCommentFetcher.minRequestGapMs = minRequestGapMs
         this@DouyinCommentFetcher.adaptivePace = adaptive
+        this@DouyinCommentFetcher.onRiskSignal = onRiskSignal
         val cleanId = awemeId.trim()
         if (cleanId.isBlank()) {
             return@withContext FetchResult(null, error = "缺少抖音作品 ID，无法拉取评论")
@@ -849,6 +852,9 @@ class DouyinCommentFetcher {
     /** 自适应节奏（多路并行时各路共用同一个） */
     @Volatile private var adaptivePace: CommentGuard.AdaptivePace? = null
 
+    /** 风控信号回调（队列计数用） */
+    @Volatile private var onRiskSignal: (() -> Unit)? = null
+
     /** 下一次请求前等多久：有自适应节奏就听它的，否则用固定档位 */
     private fun nextDelay(pace: CommentGuard.Pace, reply: Boolean = false): Long =
         adaptivePace?.nextDelayMs()
@@ -864,6 +870,7 @@ class DouyinCommentFetcher {
 
     /** 出现风控信号时告诉自适应节奏 */
     private fun noteRisk() {
+        onRiskSignal?.invoke()
         val a = adaptivePace ?: return
         a.recordRisk()
         LogFile.w(TAG, "自适应节奏：出现风控信号，放慢到 ${a.currentDelayMs()}ms，回到 ${a.streams()} 路（上限降到 ${a.maxStreams()} 路）")

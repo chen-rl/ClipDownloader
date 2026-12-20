@@ -84,25 +84,43 @@ class PreferencesManager(context: Context) {
         prefs.edit().putBoolean("comment_backfill_paused", paused).apply()
     }
 
-    /** 后台补齐用快档（仍然串行，只是请求间隔和作品间停顿更短）；默认稳档 */
-    fun isCommentBackfillFast(): Boolean = prefs.getBoolean("comment_backfill_fast", false)
+    // === 后台补齐评论的速度：稳（固定慢速串行）/ 自适应（从慢起步，不出风控信号就提速）。
+    //     自适应的三个细项都有可选项，存进来的值不在可选项里（比如被改过）就回到默认 ===
 
-    fun setCommentBackfillFast(fast: Boolean) {
-        prefs.edit().putBoolean("comment_backfill_fast", fast).apply()
+    fun getCommentBackfillSpeed(): Int =
+        prefs.getInt("comment_backfill_speed", BACKFILL_SPEED_ADAPTIVE).let {
+            if (it == BACKFILL_SPEED_STEADY) BACKFILL_SPEED_STEADY else BACKFILL_SPEED_ADAPTIVE
+        }
+
+    fun setCommentBackfillSpeed(speed: Int) {
+        prefs.edit().putInt("comment_backfill_speed", if (speed == BACKFILL_SPEED_STEADY) BACKFILL_SPEED_STEADY else BACKFILL_SPEED_ADAPTIVE).apply()
     }
 
-    /** 后台补齐同时几路并行（1 = 串行，默认；最多 [CommentGuard.MAX_PARALLEL]）。实验性选项 */
-    fun getCommentBackfillParallel(): Int = prefs.getInt("comment_backfill_parallel", 1)
+    /** 自适应最多同时几路（默认 [CommentGuard.ADAPTIVE_MAX_STREAMS]） */
+    fun getCommentBackfillMaxStreams(): Int =
+        prefs.getInt("comment_backfill_max_streams", CommentGuard.ADAPTIVE_MAX_STREAMS)
+            .takeIf { it in CommentGuard.BACKFILL_STREAM_OPTIONS } ?: CommentGuard.ADAPTIVE_MAX_STREAMS
 
-    fun setCommentBackfillParallel(parallel: Int) {
-        prefs.edit().putInt("comment_backfill_parallel", parallel.coerceIn(1, CommentGuard.MAX_PARALLEL)).apply()
+    fun setCommentBackfillMaxStreams(streams: Int) {
+        prefs.edit().putInt("comment_backfill_max_streams", streams).apply()
     }
 
-    /** 后台补齐用自适应节奏（从慢起步、不出风控信号就提速，出信号就放慢）；默认关 */
-    fun isCommentBackfillAdaptive(): Boolean = prefs.getBoolean("comment_backfill_adaptive", false)
+    /** 自适应时单路最快请求间隔（毫秒，默认 [CommentGuard.ADAPTIVE_MIN_DELAY_MS]） */
+    fun getCommentBackfillMinDelayMs(): Long =
+        prefs.getLong("comment_backfill_min_delay_ms", CommentGuard.ADAPTIVE_MIN_DELAY_MS)
+            .takeIf { it in CommentGuard.BACKFILL_MIN_DELAY_OPTIONS } ?: CommentGuard.ADAPTIVE_MIN_DELAY_MS
 
-    fun setCommentBackfillAdaptive(enabled: Boolean) {
-        prefs.edit().putBoolean("comment_backfill_adaptive", enabled).apply()
+    fun setCommentBackfillMinDelayMs(ms: Long) {
+        prefs.edit().putLong("comment_backfill_min_delay_ms", ms).apply()
+    }
+
+    /** 自适应提速前的观察期：每连续多少次正常返回才提一档（默认 [CommentGuard.ADAPTIVE_SPEEDUP_EVERY]） */
+    fun getCommentBackfillSpeedUpEvery(): Int =
+        prefs.getInt("comment_backfill_speedup_every", CommentGuard.ADAPTIVE_SPEEDUP_EVERY)
+            .takeIf { it in CommentGuard.BACKFILL_SPEEDUP_OPTIONS } ?: CommentGuard.ADAPTIVE_SPEEDUP_EVERY
+
+    fun setCommentBackfillSpeedUpEvery(every: Int) {
+        prefs.edit().putInt("comment_backfill_speedup_every", every).apply()
     }
 
     /** 某个作品后台补齐连续没有进展的次数（到 [com.clipdownloader.model.CommentBackfillPlan.MAX_ATTEMPTS] 就不再自动补） */
@@ -427,6 +445,12 @@ class PreferencesManager(context: Context) {
     companion object {
         const val KEY_CONSUMED_CLIPS = "consumed_clips"
         const val MAX_CONSUMED_CLIPS = 200
+
+        /** 补齐速度：稳（固定慢速串行） */
+        const val BACKFILL_SPEED_STEADY = 0
+
+        /** 补齐速度：自适应（从慢起步，不出风控信号就提速） */
+        const val BACKFILL_SPEED_ADAPTIVE = 1
 
         /** 内置通道定义版本：升级后把存储里同域名的内置通道刷新成新定义（自定义通道不动）
          *  v3（2026-08-24）：修复 v2 迁移只替换不追加的问题——跑过 v2 的设备
