@@ -44,15 +44,15 @@ class PreferencesManager(context: Context) {
      * 第一次读取时迁移成「全部」；想要 100 的可以在设置里再选回去。
      */
     fun getCommentLimit(): Int {
-        if (!prefs.getBoolean("comment_limit_migrated", false)) {
+        if (!readPref("comment_limit_migrated", false) { prefs.getBoolean("comment_limit_migrated", false) }) {
             val legacyIsDefault = prefs.contains("comment_limit") &&
-                runCatching { prefs.getInt("comment_limit", 0) == 100 }.getOrDefault(false)
+                readPref("comment_limit", false) { prefs.getInt("comment_limit", 0) == 100 }
             prefs.edit()
                 .putBoolean("comment_limit_migrated", true)
                 .apply()
             if (legacyIsDefault) prefs.edit().putInt("comment_limit", CommentGuard.LIMIT_ALL).apply()
         }
-        val v = prefs.getInt("comment_limit", CommentGuard.LIMIT_ALL)
+        val v = readPref("comment_limit", CommentGuard.LIMIT_ALL) { prefs.getInt("comment_limit", CommentGuard.LIMIT_ALL) }
         return if (v == CommentGuard.LIMIT_ALL) CommentGuard.LIMIT_ALL else v.coerceIn(20, 2000)
     }
 
@@ -69,8 +69,10 @@ class PreferencesManager(context: Context) {
      * 旧版本把「主页批量自动抓评上限」设成 0（仅单作品）的用户是明确不要批量抓评，升级后保持关闭。
      */
     fun isCommentBackfillEnabled(): Boolean {
-        if (prefs.contains("comment_backfill_enabled")) return prefs.getBoolean("comment_backfill_enabled", true)
-        return prefs.getInt("comment_batch_limit", 5) != 0
+        if (prefs.contains("comment_backfill_enabled")) {
+            return readPref("comment_backfill_enabled", true) { prefs.getBoolean("comment_backfill_enabled", true) }
+        }
+        return readPref("comment_batch_limit", 5) { prefs.getInt("comment_batch_limit", 5) } != 0
     }
 
     fun setCommentBackfillEnabled(enabled: Boolean) {
@@ -78,7 +80,8 @@ class PreferencesManager(context: Context) {
     }
 
     /** 用户按了「暂停」：后台补齐先停着，作品库顶部可以继续 */
-    fun isCommentBackfillPaused(): Boolean = prefs.getBoolean("comment_backfill_paused", false)
+    fun isCommentBackfillPaused(): Boolean =
+        readPref("comment_backfill_paused", false) { prefs.getBoolean("comment_backfill_paused", false) }
 
     fun setCommentBackfillPaused(paused: Boolean) {
         prefs.edit().putBoolean("comment_backfill_paused", paused).apply()
@@ -88,7 +91,9 @@ class PreferencesManager(context: Context) {
     //     自适应的三个细项都有可选项，存进来的值不在可选项里（比如被改过）就回到默认 ===
 
     fun getCommentBackfillSpeed(): Int =
-        prefs.getInt("comment_backfill_speed", BACKFILL_SPEED_ADAPTIVE).let {
+        readPref("comment_backfill_speed", BACKFILL_SPEED_ADAPTIVE) {
+            prefs.getInt("comment_backfill_speed", BACKFILL_SPEED_ADAPTIVE)
+        }.let {
             if (it == BACKFILL_SPEED_STEADY) BACKFILL_SPEED_STEADY else BACKFILL_SPEED_ADAPTIVE
         }
 
@@ -98,7 +103,9 @@ class PreferencesManager(context: Context) {
 
     /** 自适应最多同时几路（默认 [CommentGuard.ADAPTIVE_MAX_STREAMS]） */
     fun getCommentBackfillMaxStreams(): Int =
-        prefs.getInt("comment_backfill_max_streams", CommentGuard.ADAPTIVE_MAX_STREAMS)
+        readPref("comment_backfill_max_streams", CommentGuard.ADAPTIVE_MAX_STREAMS) {
+            prefs.getInt("comment_backfill_max_streams", CommentGuard.ADAPTIVE_MAX_STREAMS)
+        }
             .takeIf { it in CommentGuard.BACKFILL_STREAM_OPTIONS } ?: CommentGuard.ADAPTIVE_MAX_STREAMS
 
     fun setCommentBackfillMaxStreams(streams: Int) {
@@ -107,7 +114,9 @@ class PreferencesManager(context: Context) {
 
     /** 自适应时单路最快请求间隔（毫秒，默认 [CommentGuard.ADAPTIVE_MIN_DELAY_MS]） */
     fun getCommentBackfillMinDelayMs(): Long =
-        prefs.getLong("comment_backfill_min_delay_ms", CommentGuard.ADAPTIVE_MIN_DELAY_MS)
+        readPref("comment_backfill_min_delay_ms", CommentGuard.ADAPTIVE_MIN_DELAY_MS) {
+            prefs.getLong("comment_backfill_min_delay_ms", CommentGuard.ADAPTIVE_MIN_DELAY_MS)
+        }
             .takeIf { it in CommentGuard.BACKFILL_MIN_DELAY_OPTIONS } ?: CommentGuard.ADAPTIVE_MIN_DELAY_MS
 
     fun setCommentBackfillMinDelayMs(ms: Long) {
@@ -116,7 +125,9 @@ class PreferencesManager(context: Context) {
 
     /** 自适应提速前的观察期：每连续多少次正常返回才提一档（默认 [CommentGuard.ADAPTIVE_SPEEDUP_EVERY]） */
     fun getCommentBackfillSpeedUpEvery(): Int =
-        prefs.getInt("comment_backfill_speedup_every", CommentGuard.ADAPTIVE_SPEEDUP_EVERY)
+        readPref("comment_backfill_speedup_every", CommentGuard.ADAPTIVE_SPEEDUP_EVERY) {
+            prefs.getInt("comment_backfill_speedup_every", CommentGuard.ADAPTIVE_SPEEDUP_EVERY)
+        }
             .takeIf { it in CommentGuard.BACKFILL_SPEEDUP_OPTIONS } ?: CommentGuard.ADAPTIVE_SPEEDUP_EVERY
 
     fun setCommentBackfillSpeedUpEvery(every: Int) {
@@ -124,7 +135,22 @@ class PreferencesManager(context: Context) {
     }
 
     /** 某个作品后台补齐连续没有进展的次数（到 [com.clipdownloader.model.CommentBackfillPlan.MAX_ATTEMPTS] 就不再自动补） */
-    fun getCommentFailCount(workToken: String): Int = prefs.getInt("comment_fail_$workToken", 0)
+    fun getCommentFailCount(workToken: String): Int =
+        readPref("comment_fail_$workToken", 0) { prefs.getInt("comment_fail_$workToken", 0) }
+
+    /**
+     * 容错读取：设置值的类型和预期不一致时返回默认值，而不是抛 ClassCastException。
+     * 这些读取大多发生在主界面创建或补齐扫描里，抛异常会让 App 每次启动都崩。
+     * （实测踩过：「单路最快请求间隔」被写成了整数，App 一启动就崩。）
+     */
+    private fun <T> readPref(key: String, default: T, reader: () -> T): T =
+        try {
+            reader()
+        } catch (e: ClassCastException) {
+            // 顺手把这个坏值清掉，之后读到的就是默认值
+            prefs.edit().remove(key).apply()
+            default
+        }
 
     fun setCommentFailCount(workToken: String, count: Int) {
         val key = "comment_fail_$workToken"
@@ -133,7 +159,8 @@ class PreferencesManager(context: Context) {
     }
 
     /** 上一次向抖音评论接口发请求的时刻（系统时间毫秒）：进程重启后也要和它隔够防风控间隔 */
-    fun getCommentLastRequestAt(): Long = prefs.getLong("comment_last_request_at", 0L)
+    fun getCommentLastRequestAt(): Long =
+        readPref("comment_last_request_at", 0L) { prefs.getLong("comment_last_request_at", 0L) }
 
     fun setCommentLastRequestAt(atMs: Long) {
         prefs.edit().putLong("comment_last_request_at", atMs).apply()
