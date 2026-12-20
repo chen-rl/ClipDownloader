@@ -234,9 +234,14 @@ class MainActivity : AppCompatActivity() {
 
         // 作品库的适配器要先建好：底部导航恢复到「作品库」页签时会立刻刷新它
         setupLibrary()
-        // 后台自动归档评论完成后，立即刷新作品库卡片上的「评 N」角标
+        // 评论补齐过程中每完成一个任务就刷新作品库的「评 N」角标。
+        // 8 路并行时小作品一个接一个完成，每次都强刷会把界面线程刷爆（点击要等好几秒才响应），
+        // 所以合并成最多每 2 秒刷一次
         commentDoneListener = { event ->
-            if (event.archive != null) refreshLibrary(force = true)
+            if (event.archive != null) {
+                uiHandler.removeCallbacks(libraryRefreshAfterComments)
+                uiHandler.postDelayed(libraryRefreshAfterComments, 2000L)
+            }
         }
         com.clipdownloader.download.CommentArchiveQueue.get(this)
             .addCompletionListener(commentDoneListener!!)
@@ -1685,6 +1690,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==================== 后台补齐评论 ====================
+
+    /** 评论补齐完成后的作品库刷新（合并执行，见 [commentDoneListener]） */
+    private val libraryRefreshAfterComments = Runnable {
+        if (!isFinishing && !isDestroyed) refreshLibrary(force = true)
+    }
 
     /** 队列状态、待补数量一变就刷新作品库顶部那行；同一帧内的多次通知合并成一次 */
     private val backfillRender = Runnable {

@@ -86,11 +86,6 @@ class DouyinCommentFetcher {
     /** 一次 HTTP 请求的结果；[networkError] = 抛了网络异常（断网 / 超时），此时 [code] 为 -1 */
     private class HttpResult(val code: Int, val json: JSONObject?, val networkError: Boolean)
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
 
     /**
      * 拉取指定抖音作品的评论、二级回复与配图，合并已有档案并落盘为 `comments.json` + `comments.txt`。
@@ -127,6 +122,8 @@ class DouyinCommentFetcher {
         shardCount: Int = 1,
         /** 每出现一次风控信号（403 / 429 / 空体 / status 非 0）时回调（队列用来计数、给界面显示） */
         onRiskSignal: (() -> Unit)? = null,
+        /** 每次发请求前问一次：返回 true 表示用户暂停 / 关了开关，做完这一次就停，已抓到的照常存盘 */
+        abortCheck: (() -> Boolean)? = null,
         /** 多路并行时，这次任务的每个请求发出前，与「任意一次请求」至少隔这么久（0 = 不限） */
         minRequestGapMs: Long = 0L,
         /** 自适应节奏（后台补齐用）：请求间隔按风控信号动态调整；为空时按 [pace] 的固定间隔 */
@@ -136,6 +133,9 @@ class DouyinCommentFetcher {
         this@DouyinCommentFetcher.minRequestGapMs = minRequestGapMs
         this@DouyinCommentFetcher.adaptivePace = adaptive
         this@DouyinCommentFetcher.onRiskSignal = onRiskSignal
+        this@DouyinCommentFetcher.onRiskSignal = onRiskSignal
+        this@DouyinCommentFetcher.abortCheck = abortCheck
+        this@DouyinCommentFetcher.preempted = false
         val cleanId = awemeId.trim()
         if (cleanId.isBlank()) {
             return@withContext FetchResult(null, error = "缺少抖音作品 ID，无法拉取评论")
@@ -198,6 +198,13 @@ class DouyinCommentFetcher {
             }
 
             while (mode != Phase.REPLIES) {
+                if (abortCheck?.invoke() == true) {
+                    // 用户暂停 / 关了开关：停下，已抓到的照常存盘，剩下的以后接着补
+                    preempted = true
+                    mainComplete = false
+                    stopReason = "用户暂停 / 关闭了补齐"
+                    break
+                }
                 if (parsedComments.size >= mainCap) {
                     truncated = true // 到了用户设的上限
                     stopReason = "到了用户设的上限"
@@ -394,6 +401,8 @@ class DouyinCommentFetcher {
                 return@withContext FetchResult(done)
             }
             when {
+                // 用户让这个任务收手：回复一个都不抓，全部留给之后
+                preempted -> repliesPending = replyCandidates.isNotEmpty()
                 // 只抓主评：回复留给后台补齐
                 mode == Phase.MAIN -> repliesPending = replyCandidates.isNotEmpty()
                 // 主评阶段就被打断了：回复一条都没抓
@@ -409,6 +418,11 @@ class DouyinCommentFetcher {
                         ?: return@withContext FetchResult(null, error = "抖音网页身份缺少 uifid，请重新尝试")
                     var idx = 0
                     while (idx < selectedIds.size) {
+                        if (abortCheck?.invoke() == true) {
+                            preempted = true
+                            LogFile.d(TAG, "用户暂停 / 关闭了补齐，这一轮回复提前收尾 aweme=$cleanId，已处理 $idx 个楼层")
+                            break
+                        }
                         // 这一轮的回复请求额度用完：先落盘，剩下的下一轮接着补
                         if (replyRequests >= maxReplyRequestsThisSession) {
                             LogFile.d(
@@ -527,9 +541,10 @@ class DouyinCommentFetcher {
                     "还有 ${merged.pendingReplyThreads()} 个楼层的回复没翻到底，熔断=$riskTripped，网络异常=$networkError）"
             )
             // 这次任务负责的部分是否正常做完：主评阶段看主评有没有翻到底；
-            // 只补回复的一轮正常收尾就算做完（额度用完提前收尾也算，剩下的下一轮接着补）
-            val completed = !riskTripped && !networkError &&
-                (mode == Phase.REPLIES || mainComplete)
+            // 只补回复的一轮正常收尾就算做完（额度用完提前收尾也算，剩下的下一轮接着补）。
+            // 用户暂停 / 关开关导致的收尾不算失败（否则暂停两次这个作品就被当成补不了了）
+            val completed = preempted || (!riskTripped && !networkError &&
+                (mode == Phase.REPLIES || mainComplete))
             FetchResult(
                 archive = merged,
                 downloadedImages = downloadedImages,
@@ -846,14 +861,18 @@ class DouyinCommentFetcher {
 
     /** 多路并行时跨线程请求的最小间隔（毫秒），0 = 不限 */
     @Volatile private var minRequestGapMs = 0L
-    private val requestSlotLock = Any()
-    private var nextRequestAtElapsed = 0L
 
     /** 自适应节奏（多路并行时各路共用同一个） */
     @Volatile private var adaptivePace: CommentGuard.AdaptivePace? = null
 
     /** 风控信号回调（队列计数用） */
     @Volatile private var onRiskSignal: (() -> Unit)? = null
+
+    /** 协作式中止：每次发请求前问一次（用户暂停 / 关开关） */
+    @Volatile private var abortCheck: (() -> Boolean)? = null
+
+    /** 用户让这个任务收手了（不算风控、不算失败） */
+    @Volatile private var preempted = false
 
     /** 下一次请求前等多久：有自适应节奏就听它的，否则用固定档位 */
     private fun nextDelay(pace: CommentGuard.Pace, reply: Boolean = false): Long =
@@ -953,6 +972,17 @@ class DouyinCommentFetcher {
 
     companion object {
         private const val TAG = "DouyinCommentFetcher"
+
+        /** HTTP 客户端全局共享：抓取器是每个任务一个实例（任务自己的状态不放在共享字段里），连接池不跟着重建 */
+        private val client = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+
+        /** 跨线程请求排队用的状态：任意两次请求（跨线程）之间至少隔 minGapMs，全进程只有这一份 */
+        private val requestSlotLock = Any()
+        private var nextRequestAtElapsed = 0L
         private const val COMMENT_LIST_API = "https://www.douyin.com/aweme/v1/web/comment/list/"
         /** 每个作品一把锁：几路分片同时给同一个作品补回复时，「读最新档案 → 合并 → 写回」不能交错 */
         private val workLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()

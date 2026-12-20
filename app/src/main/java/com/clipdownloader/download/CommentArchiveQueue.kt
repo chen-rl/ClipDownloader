@@ -89,7 +89,8 @@ class CommentArchiveQueue private constructor(context: Context) {
     private val prefs = PreferencesManager(appContext)
     private val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val fetcher = DouyinCommentFetcher()
+    // 抓取器每个任务新建一个实例：任务自己的状态（中止检查、自适应节奏、请求间隔日志）都在实例里，
+    // 多路并行时不会互相覆盖；HTTP 客户端和跨线程最小间隔是全局共享的
 
     /** 全应用共享的抖音评论风控熔断器 */
     val circuitBreaker = CommentGuard.CircuitBreaker()
@@ -206,14 +207,16 @@ class CommentArchiveQueue private constructor(context: Context) {
         return null
     }
 
-    /** 清空所有尚未开始的后台自动任务（用户关开关或触发熔断时调用） */
+    /** 清空所有尚未开始的后台自动任务（用户关开关或触发熔断时调用）；进行中的后台补齐任务也会尽快收手 */
     fun cancelPendingAuto(): Int {
         val removed: Int
         synchronized(lock) {
             val before = pending.size
             pending.removeAll { it.isAuto }
             removed = before - pending.size
+            backfillCancelGeneration++
         }
+        wakeSignal.tryEmit(Unit)
         if (removed > 0) notifyStateChanged()
         return removed
     }
@@ -457,7 +460,7 @@ class CommentArchiveQueue private constructor(context: Context) {
                     else -> ""
                 }
                 val res = try {
-                    fetcher.fetchAndSave(
+                    DouyinCommentFetcher().fetchAndSave(
                         awemeId = task.awemeId,
                         workToken = task.workToken,
                         workDir = task.workDir,
@@ -469,6 +472,10 @@ class CommentArchiveQueue private constructor(context: Context) {
                         phase = task.phase,
                         shard = task.shard,
                         shardCount = task.shardCount,
+                        // 用户暂停 / 关了开关 / 触发熔断：这个后台任务做完手上这一次请求就停，已抓到的先存盘
+                        abortCheck = if (task.isBackfill) ({
+                            synchronized(lock) { task.backfillGen != backfillCancelGeneration }
+                        }) else null,
                         pace = pace,
                         activity = task.activityRef?.get(),
                         circuitBreaker = circuitBreaker,
