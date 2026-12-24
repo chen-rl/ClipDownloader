@@ -25,7 +25,16 @@ data class SavedProfile(
      */
     val completeFetch: Boolean = false,
     /** 最近一次拉新/下载的状态摘要（供列表副文案直观展示） */
-    val lastStatus: String = ""
+    val lastStatus: String = "",
+    /** 上次已知的抖音号（抖音资料接口的 unique_id；其它平台为空）。旧记录、还没查到时为空 */
+    val handle: String = "",
+    /** 平台分配的数字用户 ID（抖音 uid；其它平台为空）。博主改抖音号、改名，它都不变 */
+    val uid: String = "",
+    /** 最近一次检测到改号 / 改名之前的值（没检测到过变化则为空） */
+    val previousHandle: String = "",
+    val previousAuthor: String = "",
+    /** 最近一次检测到改号 / 改名的时间（毫秒；0 = 没检测到过） */
+    val changedAt: Long = 0L,
 ) {
     val key: String
         get() = SavedProfiles.keyOf(platform, profileId, profileUrl)
@@ -114,7 +123,13 @@ object SavedProfiles {
             else existing?.lastCheckedAt ?: 0L,
             lastTotalWorks = total,
             completeFetch = incoming.completeFetch || (existing?.completeFetch == true),
-            lastStatus = incoming.lastStatus.ifBlank { existing?.lastStatus.orEmpty() }
+            lastStatus = incoming.lastStatus.ifBlank { existing?.lastStatus.orEmpty() },
+            // 身份字段：这次拿到的优先，没拿到（空串）就保留原来的；变化历史同理
+            handle = incoming.handle.ifBlank { existing?.handle.orEmpty() },
+            uid = incoming.uid.ifBlank { existing?.uid.orEmpty() },
+            previousHandle = incoming.previousHandle.ifBlank { existing?.previousHandle.orEmpty() },
+            previousAuthor = incoming.previousAuthor.ifBlank { existing?.previousAuthor.orEmpty() },
+            changedAt = if (incoming.changedAt > 0L) incoming.changedAt else existing?.changedAt ?: 0L
         )
         val remaining = list.filterNot { it.key in targetKeys || it.key == merged.key }
         return (listOf(merged) + remaining).sortedByDescending { it.lastCheckedAt }
@@ -150,6 +165,63 @@ object SavedProfiles {
             }
         return result
     }
+
+    /** 这次拉新拿到的博主身份：昵称（作品列表接口）、抖音号（资料接口）、数字 uid（作品列表接口） */
+    data class Identity(val author: String, val handle: String, val uid: String)
+
+    /**
+     * 身份变化：[handle] 是「旧抖音号 to 新抖音号」，[name] 是「旧昵称 to 新昵称」；没变的那一段为 null。
+     * 只有两边都非空且不同才算变化——查不到抖音号、或拿空值顶替，都不能当成「改了」。
+     */
+    data class Change(
+        val handle: Pair<String, String>? = null,
+        val name: Pair<String, String>? = null
+    ) {
+        val any: Boolean get() = handle != null || name != null
+
+        /** 给人看的说明（不带博主名），如「抖音号 dy6waq2pw5bb → kuaikuailelellll，改名 樂 → 新名」 */
+        fun describe(): String = listOfNotNull(
+            handle?.let { "抖音号 ${it.first} → ${it.second}" },
+            name?.let { "改名 ${it.first} → ${it.second}" },
+        ).joinToString("，")
+    }
+
+    /**
+     * 把这次拉新拿到的身份并进要保存的博主记录，并和库里原来的（[before]）比对出变化。
+     * - 抖音号 / 数字 uid：这次拿到了就用这次的，没拿到保留原来的；
+     * - 变化历史：变了就记下变化前的值和时间，没变就保留原有的历史。
+     *
+     * 背景实测（2026-12-24）：博主改抖音号后 sec_uid、uid 都不变，变的只有抖音号和昵称；
+     * 而作品列表接口登录态下也不返回抖音号，所以抖音号只能靠资料接口单独查。
+     */
+    fun applyIdentity(
+        incoming: SavedProfile,
+        before: SavedProfile?,
+        identity: Identity,
+        nowMs: Long
+    ): Pair<SavedProfile, Change> {
+        val oldHandle = before?.handle.orEmpty()
+        val oldAuthor = before?.author.orEmpty()
+        val handleChange =
+            if (oldHandle.isNotBlank() && identity.handle.isNotBlank() && identity.handle != oldHandle) oldHandle to identity.handle
+            else null
+        val nameChange =
+            if (oldAuthor.isNotBlank() && identity.author.isNotBlank() && identity.author != oldAuthor) oldAuthor to identity.author
+            else null
+        val change = Change(handleChange, nameChange)
+        val merged = incoming.copy(
+            handle = identity.handle.ifBlank { oldHandle },
+            uid = identity.uid.ifBlank { before?.uid.orEmpty() },
+            previousHandle = if (handleChange != null) oldHandle else before?.previousHandle.orEmpty(),
+            previousAuthor = if (nameChange != null) oldAuthor else before?.previousAuthor.orEmpty(),
+            changedAt = if (change.any) nowMs else before?.changedAt ?: 0L,
+        )
+        return merged to change
+    }
+
+    /** [applyIdentity] 的常用形态：只要合并后的记录，不关心变化（首次把博主存进列表时用） */
+    fun withIdentity(incoming: SavedProfile, before: SavedProfile?, identity: Identity): SavedProfile =
+        applyIdentity(incoming, before, identity, System.currentTimeMillis()).first
 
     /**
      * 增量拉新分页早停判据：

@@ -147,7 +147,9 @@ class MainActivity : AppCompatActivity() {
         val successWorks: Int,
         val totalWorks: Int,
         val fetchComplete: Boolean,
-        val guestLimited: Boolean = false
+        val guestLimited: Boolean = false,
+        /** 解析时查到的博主身份（昵称 / 抖音号 / uid），下载时写进已保存博主 */
+        val identity: SavedProfiles.Identity = SavedProfiles.Identity("", "", "")
     )
     @Volatile private var profileParsing = false
     private var activeRefreshProfileKey: String? = null
@@ -620,6 +622,11 @@ class MainActivity : AppCompatActivity() {
             onRemove = { profile ->
                 savedProfileStore.remove(profile.key)
                 Toast.makeText(this, "已移出 ${profile.author.ifBlank { profile.profileId }}", Toast.LENGTH_SHORT).show()
+            },
+            onCopyLink = { profile ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("主页链接", profile.profileUrl))
+                Toast.makeText(this, "已复制 ${profile.author.ifBlank { profile.profileId }} 的主页链接", Toast.LENGTH_SHORT).show()
             }
         )
         binding.viewProfile.recyclerSavedProfiles.layoutManager = LinearLayoutManager(this)
@@ -706,16 +713,20 @@ class MainActivity : AppCompatActivity() {
                     val canMarkComplete = g.fetchComplete
                     val savedKey = SavedProfiles.keyOf(g.platform, g.profileId, g.canonicalUrl)
                     savedProfileStore.upsert(
-                        SavedProfile(
-                            platform = g.platform,
-                            profileId = g.profileId,
-                            profileUrl = g.canonicalUrl,
-                            author = g.author,
-                            avatarUrl = g.avatar,
-                            lastCheckedAt = System.currentTimeMillis(),
-                            lastTotalWorks = g.totalWorks,
-                            completeFetch = false,
-                            lastStatus = "下载中（新增 ${g.works.size} 个）"
+                        SavedProfiles.withIdentity(
+                            SavedProfile(
+                                platform = g.platform,
+                                profileId = g.profileId,
+                                profileUrl = g.canonicalUrl,
+                                author = g.author,
+                                avatarUrl = g.avatar,
+                                lastCheckedAt = System.currentTimeMillis(),
+                                lastTotalWorks = g.totalWorks,
+                                completeFetch = false,
+                                lastStatus = "下载中（新增 ${g.works.size} 个）"
+                            ),
+                            savedProfileStore.findByKey(savedKey),
+                            g.identity
                         )
                     )
                     downloadManager.enqueueProfileWorks(
@@ -909,21 +920,27 @@ class MainActivity : AppCompatActivity() {
                     skippedWorksAll += workCount - todo.map { profileWorkKeyOf(it) }.distinct().size
                     val fetchComplete = !listing.guestLimited && !listing.truncated
                     val guestLimited = platform == Platform.DOUYIN && listing.guestLimited
+                    // 第一次把博主存进列表时就记下抖音号，之后才能发现他改号
+                    val identity = douyinIdentity(platform, resolvedId, listing.author, listing.authorUid)
 
                     // 这个博主没有新作品：记入已保存博主，不进入待下载列表
                     if (todo.isEmpty()) {
                         val guestHint = if (guestLimited) "·游客" else ""
                         savedProfileStore.upsert(
-                            SavedProfile(
-                                platform = platform,
-                                profileId = resolvedId,
-                                profileUrl = canonicalUrl,
-                                author = listing.author,
-                                avatarUrl = listing.avatar,
-                                lastCheckedAt = System.currentTimeMillis(),
-                                lastTotalWorks = maxOf(listing.total, workCount),
-                                completeFetch = fetchComplete,
-                                lastStatus = "已是最新$guestHint"
+                            SavedProfiles.withIdentity(
+                                SavedProfile(
+                                    platform = platform,
+                                    profileId = resolvedId,
+                                    profileUrl = canonicalUrl,
+                                    author = listing.author,
+                                    avatarUrl = listing.avatar,
+                                    lastCheckedAt = System.currentTimeMillis(),
+                                    lastTotalWorks = maxOf(listing.total, workCount),
+                                    completeFetch = fetchComplete,
+                                    lastStatus = "已是最新$guestHint"
+                                ),
+                                savedProfileStore.findByKey(SavedProfiles.keyOf(platform, resolvedId, canonicalUrl)),
+                                identity
                             )
                         )
                         issues.add("${listing.author}：没有新作品（已下载 $workCount 个）")
@@ -953,7 +970,8 @@ class MainActivity : AppCompatActivity() {
                             successWorks = successCount,
                             totalWorks = maxOf(listing.total, workCount),
                             fetchComplete = fetchComplete,
-                            guestLimited = guestLimited
+                            guestLimited = guestLimited,
+                            identity = identity
                         )
                     )
                     // 博主与博主之间留随机间隔，避免连续拉多个主页触发风控
@@ -1100,12 +1118,15 @@ class MainActivity : AppCompatActivity() {
                 }) {
                     is ProfileRefreshOutcome.UpToDate -> {
                         val guestHint = if (outcome.guestLimited) "（游客仅查最新一页，登录抖音可查全量）" else ""
-                        h.tvProfileStatus.text = "${outcome.author}：已是最新，没有新作品$guestHint"
+                        h.tvProfileStatus.text = "${outcome.author}：已是最新，没有新作品$guestHint" + changeSuffix(outcome.change)
                         Toast.makeText(this@MainActivity, "${outcome.author}：已是最新，没有新作品", Toast.LENGTH_SHORT).show()
+                        toastIdentityChange(outcome.author, outcome.change)
                     }
                     is ProfileRefreshOutcome.NewWorks -> {
                         val guestHint = if (outcome.guestLimited) "（游客仅含首页）" else ""
-                        h.tvProfileStatus.text = "${outcome.author}：发现 ${outcome.newCount} 个新作品，已按最高画质开始下载$guestHint"
+                        h.tvProfileStatus.text = "${outcome.author}：发现 ${outcome.newCount} 个新作品，已按最高画质开始下载$guestHint" +
+                            changeSuffix(outcome.change)
+                        toastIdentityChange(outcome.author, outcome.change)
                         Toast.makeText(
                             this@MainActivity,
                             "${outcome.author}：发现 ${outcome.newCount} 个新作品，开始下载",
@@ -1147,6 +1168,8 @@ class MainActivity : AppCompatActivity() {
             var updatedBloggers = 0
             var totalNewWorks = 0
             var failed = 0
+            // 这次发现改了抖音号 / 昵称的博主
+            val changed = mutableListOf<String>()
             try {
                 for ((idx, profile) in targets.withIndex()) {
                     val label = profile.author.ifBlank { profile.profileId.ifBlank { profile.platform.displayName } }
@@ -1156,11 +1179,15 @@ class MainActivity : AppCompatActivity() {
                     when (val outcome = executeProfileRefresh(profile, forceFullScan = false) { msg ->
                         h.tvBatchRefreshStatus.text = "正在拉新 (${idx + 1}/${targets.size}) $label：$msg"
                     }) {
-                        is ProfileRefreshOutcome.UpToDate -> checked++
+                        is ProfileRefreshOutcome.UpToDate -> {
+                            checked++
+                            if (outcome.change.any) changed.add(outcome.author)
+                        }
                         is ProfileRefreshOutcome.NewWorks -> {
                             checked++
                             updatedBloggers++
                             totalNewWorks += outcome.newCount
+                            if (outcome.change.any) changed.add(outcome.author)
                         }
                         is ProfileRefreshOutcome.Failed -> {
                             checked++
@@ -1177,6 +1204,10 @@ class MainActivity : AppCompatActivity() {
                     if (totalNewWorks > 0) append(" · 新增 $totalNewWorks 个作品（$updatedBloggers 位博主已开始下载）")
                     else if (failed == 0) append(" · 均已是最新")
                     if (failed > 0) append(" · 失败 $failed 位")
+                    if (changed.isNotEmpty()) {
+                        append(" · ").append(changed.size).append(" 位改了抖音号或昵称（")
+                            .append(changed.joinToString("、")).append("）")
+                    }
                 }
                 h.tvBatchRefreshStatus.text = summary
                 Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
@@ -1235,7 +1266,14 @@ class MainActivity : AppCompatActivity() {
         onStatus("正在拉取主页列表…")
         val fetched = fetchProfileListing(platform, resolvedId, isWorkKnown, onStatus)
         val listing = fetched.listing ?: run {
-            val reason = fetched.error.ifBlank { "接口风控，请稍后重试" }
+            var reason = fetched.error.ifBlank { "接口风控，请稍后重试" }
+            // 抖音：列表拉不到时看一眼账号还在不在。不在就是注销 / 封禁，不是风控，更不是博主改了号
+            //（2026-12-24 实测：博主改抖音号后 sec_uid 不变，列表照常返回）
+            val gone = platform == Platform.DOUYIN &&
+                withContext(Dispatchers.IO) {
+                    com.clipdownloader.download.DouyinUserInfo().fetch(resolvedId)
+                } is com.clipdownloader.download.DouyinUserInfo.Result.NotFound
+            if (gone) reason = "该抖音账号已注销或被封禁，原主页链接已失效"
             savedProfileStore.updateStatus(profile.key, "拉新失败")
             return ProfileRefreshOutcome.Failed(reason)
         }
@@ -1249,9 +1287,14 @@ class MainActivity : AppCompatActivity() {
             (!listing.earlyStopped || profile.completeFetch)
         val author = listing.author.ifBlank { profile.author.ifBlank { resolvedId } }
 
-        if (todo.isEmpty()) {
-            val guestHint = if (platform == Platform.DOUYIN && listing.guestLimited) "·游客" else ""
-            savedProfileStore.upsert(
+        // 博主身份：抖音再查一次公开资料接口拿当前抖音号（作品列表接口不给），和库里原来的比对，
+        // 发现「改号 / 改名」就告诉用户。查不到只当作「这次不知道」，不算变化
+        val identity = douyinIdentity(platform, resolvedId, author, listing.authorUid)
+        val before = savedProfileStore.findByKey(profile.key)
+
+        /** 这一次要保存的博主记录：带上身份字段，以及和原来比对出的变化 */
+        fun saved(status: String, complete: Boolean): Pair<SavedProfile, SavedProfiles.Change> =
+            SavedProfiles.applyIdentity(
                 SavedProfile(
                     platform = platform,
                     profileId = resolvedId,
@@ -1260,13 +1303,21 @@ class MainActivity : AppCompatActivity() {
                     avatarUrl = listing.avatar,
                     lastCheckedAt = now,
                     lastTotalWorks = maxOf(listing.total, workCount),
-                    completeFetch = canMarkComplete,
-                    lastStatus = "已是最新$guestHint"
+                    completeFetch = complete,
+                    lastStatus = status
                 ),
-                replacedKey = replacedKey,
-                preserveLargerTotal = listing.earlyStopped
+                before,
+                identity,
+                now
             )
-            return ProfileRefreshOutcome.UpToDate(author, listing.guestLimited)
+
+        if (todo.isEmpty()) {
+            val guestHint = if (platform == Platform.DOUYIN && listing.guestLimited) "·游客" else ""
+            val (upToDate, change) = saved("已是最新$guestHint", canMarkComplete)
+            savedProfileStore.upsert(
+                upToDate, replacedKey = replacedKey, preserveLargerTotal = listing.earlyStopped
+            )
+            return ProfileRefreshOutcome.UpToDate(author, listing.guestLimited, change)
         }
 
         onStatus("解析新作品 0/${todo.size}")
@@ -1275,17 +1326,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (expanded.isEmpty()) {
             savedProfileStore.upsert(
-                SavedProfile(
-                    platform = platform,
-                    profileId = resolvedId,
-                    profileUrl = canonicalUrl,
-                    author = author,
-                    avatarUrl = listing.avatar,
-                    lastCheckedAt = now,
-                    lastTotalWorks = maxOf(listing.total, workCount),
-                    completeFetch = profile.completeFetch,
-                    lastStatus = "新作品解析失败"
-                ),
+                saved("新作品解析失败", profile.completeFetch).first,
                 replacedKey = replacedKey,
                 preserveLargerTotal = listing.earlyStopped
             )
@@ -1297,20 +1338,9 @@ class MainActivity : AppCompatActivity() {
         val newWorkCount = if (successCount > 0) successCount
         else bestWorks.map { profileWorkKeyOf(it) }.distinct().size
 
+        val (pending, change) = saved("新增 $newWorkCount 个 · 下载中", profile.completeFetch)
         savedProfileStore.upsert(
-            SavedProfile(
-                platform = platform,
-                profileId = resolvedId,
-                profileUrl = canonicalUrl,
-                author = author,
-                avatarUrl = listing.avatar,
-                lastCheckedAt = now,
-                lastTotalWorks = maxOf(listing.total, workCount),
-                completeFetch = profile.completeFetch,
-                lastStatus = "新增 $newWorkCount 个 · 下载中"
-            ),
-            replacedKey = replacedKey,
-            preserveLargerTotal = listing.earlyStopped
+            pending, replacedKey = replacedKey, preserveLargerTotal = listing.earlyStopped
         )
 
         downloadManager.enqueueProfileWorks(
@@ -1325,7 +1355,36 @@ class MainActivity : AppCompatActivity() {
             }
         }
         refreshDownloadsList()
-        return ProfileRefreshOutcome.NewWorks(author, newWorkCount, listing.guestLimited)
+        return ProfileRefreshOutcome.NewWorks(author, newWorkCount, listing.guestLimited, change)
+    }
+
+    /**
+     * 这位博主当前的身份。抖音要再查一次公开资料接口才拿得到抖音号（作品列表接口不给）；
+     * 查不到时抖音号为空，调用方只当作「这次不知道」，不会把它当成变化
+     */
+    private suspend fun douyinIdentity(
+        platform: Platform,
+        profileId: String,
+        author: String,
+        authorUid: String
+    ): SavedProfiles.Identity = if (platform != Platform.DOUYIN) {
+        SavedProfiles.Identity(author, "", authorUid)
+    } else {
+        val handle = withContext(Dispatchers.IO) {
+            (com.clipdownloader.download.DouyinUserInfo().fetch(profileId)
+                as? com.clipdownloader.download.DouyinUserInfo.Result.Found)?.info?.handle.orEmpty()
+        }
+        SavedProfiles.Identity(author, handle, authorUid)
+    }
+
+    /** 状态行里跟在结果后面的变化说明，如「 ｜ 抖音号 A → B」；没变化为空串 */
+    private fun changeSuffix(change: SavedProfiles.Change?): String =
+        if (change != null && change.any) " ｜ ${change.describe()}" else ""
+
+    /** 发现博主改了抖音号 / 改名：长提示一次。主页链接不变、拉新照常，所以只是告知 */
+    private fun toastIdentityChange(author: String, change: SavedProfiles.Change?) {
+        if (change == null || !change.any) return
+        Toast.makeText(this, "$author：${change.describe()}（主页链接不变，拉新照常）", Toast.LENGTH_LONG).show()
     }
 
     /** 拉取三平台主页列表（含 3 次退避重试与可选增量早停） */
@@ -1360,7 +1419,8 @@ class MainActivity : AppCompatActivity() {
                                 it.author, it.avatar, it.total, it.works,
                                 guestLimited = p.guestLimited,
                                 earlyStopped = p.earlyStopped,
-                                truncated = p.truncated
+                                truncated = p.truncated,
+                                authorUid = p.authorUid
                             )
                         }
                     }
@@ -1411,7 +1471,9 @@ class MainActivity : AppCompatActivity() {
         val videos: List<com.clipdownloader.model.ParsedMedia>,
         val guestLimited: Boolean = false,
         val earlyStopped: Boolean = false,
-        val truncated: Boolean = false
+        val truncated: Boolean = false,
+        /** 博主的数字 uid（只有抖音桌面站作品接口给） */
+        val authorUid: String = ""
     )
 
     private data class ProfileFetchResult(
@@ -1420,8 +1482,19 @@ class MainActivity : AppCompatActivity() {
     )
 
     private sealed class ProfileRefreshOutcome {
-        data class UpToDate(val author: String, val guestLimited: Boolean) : ProfileRefreshOutcome()
-        data class NewWorks(val author: String, val newCount: Int, val guestLimited: Boolean) : ProfileRefreshOutcome()
+        data class UpToDate(
+            val author: String,
+            val guestLimited: Boolean,
+            /** 这次拉新发现的改号 / 改名；没变化则 [SavedProfiles.Change.any] 为 false */
+            val change: SavedProfiles.Change = SavedProfiles.Change()
+        ) : ProfileRefreshOutcome()
+
+        data class NewWorks(
+            val author: String,
+            val newCount: Int,
+            val guestLimited: Boolean,
+            val change: SavedProfiles.Change = SavedProfiles.Change()
+        ) : ProfileRefreshOutcome()
         data class Failed(val reason: String) : ProfileRefreshOutcome()
     }
 

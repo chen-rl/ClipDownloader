@@ -53,6 +53,13 @@ class DouyinUserParser {
     var earlyStopped: Boolean = false
         private set
 
+    /**
+     * 这位博主的数字 uid（平台分配，注册后不变；博主改抖音号、改名都不影响）。
+     * 只有桌面站作品接口给（`aweme_list[].author.uid`），兜底通道拿不到时为空。
+     */
+    var authorUid: String = ""
+        private set
+
     /** 分页中途发生错误提前返回（列表不完整，不能标记为已完整拉取） */
     var truncated: Boolean = false
         private set
@@ -87,6 +94,7 @@ class DouyinUserParser {
         guestLimited = false
         earlyStopped = false
         truncated = false
+        authorUid = ""
         try {
             // 通道 1：桌面站作品接口
             if (activity != null) {
@@ -244,7 +252,9 @@ class DouyinUserParser {
                 }
             }
             if (author.isBlank()) {
-                author = list.optJSONObject(0)?.optJSONObject("author")?.optString("nickname").orEmpty()
+                val firstAuthor = list.optJSONObject(0)?.optJSONObject("author")
+                author = firstAuthor?.optString("nickname").orEmpty()
+                authorUid = firstAuthor?.optString("uid").orEmpty()
             }
             lastHasMore = json.optInt("has_more", 0) == 1
             val next = json.optLong("max_cursor", 0L)

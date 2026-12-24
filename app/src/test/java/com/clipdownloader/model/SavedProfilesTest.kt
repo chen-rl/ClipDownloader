@@ -197,4 +197,115 @@ class SavedProfilesTest {
             }
         )
     }
+
+    // ==================== 博主身份：抖音号 / 昵称变化的比对 ====================
+
+    private fun stored(handle: String, author: String) = SavedProfile(
+        platform = Platform.DOUYIN,
+        profileId = "MS4wLjABAAAA_test",
+        profileUrl = "https://www.douyin.com/user/MS4wLjABAAAA_test",
+        author = author,
+        handle = handle,
+        uid = "100510012107",
+        lastCheckedAt = 1000L
+    )
+
+    private fun incoming(author: String) = stored(handle = "", author = author).copy(lastCheckedAt = 2000L)
+
+    @Test
+    fun applyIdentity_reportsHandleAndNameChange_andRecordsHistory() {
+        val before = stored(handle = "dy6waq2pw5bb", author = "樂")
+        val (merged, change) = SavedProfiles.applyIdentity(
+            incoming("新名字"), before,
+            SavedProfiles.Identity(author = "新名字", handle = "kuaikuailelellll", uid = "100510012107"),
+            nowMs = 9_000L
+        )
+        assertTrue(change.any)
+        assertEquals("dy6waq2pw5bb" to "kuaikuailelellll", change.handle)
+        assertEquals("樂" to "新名字", change.name)
+        assertEquals("kuaikuailelellll", merged.handle)
+        assertEquals("新名字", merged.author)
+        assertEquals("dy6waq2pw5bb", merged.previousHandle)
+        assertEquals("樂", merged.previousAuthor)
+        assertEquals(9_000L, merged.changedAt)
+        assertEquals("抖音号 dy6waq2pw5bb → kuaikuailelellll，改名 樂 → 新名字", change.describe())
+    }
+
+    @Test
+    fun applyIdentity_firstTimeHandleIsNotAChange() {
+        // 库里还没有抖音号：第一次查到只是「记下来」，不能提示成改号
+        val before = stored(handle = "", author = "樂")
+        val (merged, change) = SavedProfiles.applyIdentity(
+            incoming("樂"), before,
+            SavedProfiles.Identity(author = "樂", handle = "kuaikuailelellll", uid = "100510012107"),
+            nowMs = 9_000L
+        )
+        assertFalse(change.any)
+        assertEquals("kuaikuailelellll", merged.handle)
+        assertEquals("", merged.previousHandle)
+        assertEquals(0L, merged.changedAt)
+    }
+
+    @Test
+    fun applyIdentity_blankFetchedValuesAreNotAChange_andKeepTheStoredOnes() {
+        // 资料接口没查到（抖音号为空）、列表昵称取空：都不能当成变化，也不能把已有的值冲掉
+        val before = stored(handle = "kuaikuailelellll", author = "樂")
+        val (merged, change) = SavedProfiles.applyIdentity(
+            incoming(""), before,
+            SavedProfiles.Identity(author = "", handle = "", uid = ""),
+            nowMs = 9_000L
+        )
+        assertFalse(change.any)
+        assertEquals("kuaikuailelellll", merged.handle)
+        assertEquals("100510012107", merged.uid)
+    }
+
+    @Test
+    fun applyIdentity_unchangedIdentityKeepsEarlierHistory() {
+        val before = stored(handle = "kuaikuailelellll", author = "樂").copy(
+            previousHandle = "dy6waq2pw5bb", changedAt = 5_000L
+        )
+        val (merged, change) = SavedProfiles.applyIdentity(
+            incoming("樂"), before,
+            SavedProfiles.Identity(author = "樂", handle = "kuaikuailelellll", uid = "100510012107"),
+            nowMs = 9_000L
+        )
+        assertFalse(change.any)
+        // 上一次改号的历史还在，时间还是当时的
+        assertEquals("dy6waq2pw5bb", merged.previousHandle)
+        assertEquals(5_000L, merged.changedAt)
+    }
+
+    @Test
+    fun applyIdentity_withoutBaseline_justStoresTheIdentity() {
+        // 这位博主是第一次拉新（库里没有旧记录）
+        val (merged, change) = SavedProfiles.applyIdentity(
+            incoming("樂"), null,
+            SavedProfiles.Identity(author = "樂", handle = "kuaikuailelellll", uid = "100510012107"),
+            nowMs = 9_000L
+        )
+        assertFalse(change.any)
+        assertEquals("kuaikuailelellll", merged.handle)
+        assertEquals("100510012107", merged.uid)
+    }
+
+    @Test
+    fun upsert_keepsIdentityFieldsWhenIncomingHasNone() {
+        val existing = stored(handle = "kuaikuailelellll", author = "樂").copy(
+            previousHandle = "dy6waq2pw5bb", previousAuthor = "舊名", changedAt = 7_000L
+        )
+        // 「解析 → 下载」那条路没带身份字段进来：已有的抖音号、uid、变化历史都不能丢
+        val next = SavedProfiles.upsert(
+            listOf(existing),
+            existing.copy(handle = "", uid = "", previousHandle = "", previousAuthor = "", changedAt = 0L,
+                         lastStatus = "下载中", lastCheckedAt = 8_000L)
+        )
+        val one = next.single()
+        assertEquals("kuaikuailelellll", one.handle)
+        assertEquals("100510012107", one.uid)
+        assertEquals("dy6waq2pw5bb", one.previousHandle)
+        assertEquals("舊名", one.previousAuthor)
+        assertEquals(7_000L, one.changedAt)
+        assertEquals("下载中", one.lastStatus)
+    }
 }

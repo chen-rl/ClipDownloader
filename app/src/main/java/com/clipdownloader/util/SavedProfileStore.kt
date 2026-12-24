@@ -65,7 +65,11 @@ class SavedProfileStore private constructor(context: Context) {
                     profileUrl = url,
                     author = p.author ?: "",
                     avatarUrl = p.avatarUrl ?: "",
-                    lastStatus = p.lastStatus ?: ""
+                    lastStatus = p.lastStatus ?: "",
+                    handle = p.handle ?: "",
+                    uid = p.uid ?: "",
+                    previousHandle = p.previousHandle ?: "",
+                    previousAuthor = p.previousAuthor ?: ""
                 )
             }.sortedByDescending { it.lastCheckedAt }
             profiles.addAll(fixed)
