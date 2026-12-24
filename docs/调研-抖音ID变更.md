@@ -645,4 +645,10 @@ curl -sS -A "$DUA" 'https://live.douyin.com/<抖音号>' | grep -oE 'MS4wLjABAAA
 
 ### 5.4 还在观察的
 
-按 10 分钟、1 小时、24 小时三个时间点复查「旧 sec_uid 是否仍有效、作品页抖音号、互动数」，结果追加在 `/tmp/opencode/research/snapshots/recheck_log.txt`，确认后再补进本节。用户手动确认的三项（旧主页链接在 App 里打开的结果、旧作品链接能否观看、搜旧 / 新抖音号的结果）待补充。
+按 10 分钟、1 小时、24 小时三个时间点复查「旧 sec_uid 是否仍有效、作品页抖音号、互动数」，结果追加在 `/tmp/opencode/research/snapshots/recheck_log.txt`，确认后再补进本节。
+
+用户在抖音 App 里手动确认的（2026-12-24 约 22:20）：
+
+- **搜旧抖音号 `dy6waq2pw5bb`：搜不到了。** 与主机侧「旧抖音号已无法反查」一致。
+- **搜新抖音号 `kuaikuailelellll`：能正常搜到**，进入主页后作品可正常观看。
+- 主页长链 `https://www.douyin.com/user/MS4wLjABAAAAvGkunPW6k3FBGdnGlBUlPWaUdWhAC8UDgjwyJKrcD2I` 改号前后相同（路径是 sec_uid）；用户看到「变了」的是 App 里每次复制新生成的 `v.douyin.com` 短链及其追踪参数。
