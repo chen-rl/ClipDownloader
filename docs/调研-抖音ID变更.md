@@ -645,7 +645,17 @@ curl -sS -A "$DUA" 'https://live.douyin.com/<抖音号>' | grep -oE 'MS4wLjABAAA
 
 ### 5.4 还在观察的
 
-按 10 分钟、1 小时、24 小时三个时间点复查「旧 sec_uid 是否仍有效、作品页抖音号、互动数」，结果追加在 `/tmp/opencode/research/snapshots/recheck_log.txt`，确认后再补进本节。
+按 10 分钟、1 小时、24 小时三个时间点复查「旧 sec_uid 是否仍有效、作品页抖音号、互动数」（脚本 `recheck.py`，结果追加在 `/tmp/opencode/research/snapshots/recheck_log.txt`）。
+
+| 时间点 | sec_uid | 旧 sec_uid 查资料 | 旧抖音号反查 | 作品页 | 作品页抖音号 / short_id / 互动数 | App 拉新（149，登录态，旧 sec_uid） |
+|---|---|---|---|---|---|---|
+| T+0（22:09） | 不变 | `status_code=0` | 查不到 | 可访问，ID 不变 | 新号 / 不变 / 不变 | 「已是最新，没有新作品」 |
+| T+4 分钟（22:13） | 不变 | `status_code=0` | 查不到 | 同上 | 同上 | — |
+| T+10 分钟（22:21） | 不变 | `status_code=0` | 查不到 | 同上 | 同上 | 「已是最新」，接口返回 uid `100510012107`、sec_uid 同改前 |
+| T+1 小时（23:11） | 不变 | `status_code=0` | 查不到 | 同上 | 同上 | 「已是最新」（23:16） |
+| T+24 小时 | 待补 | | | | | |
+
+到 1 小时为止没有任何「过一阵才失效」的迹象：旧 sec_uid 一直有效，作品页上的抖音号从 T+0 起就是新号。
 
 用户在抖音 App 里手动确认的（2026-12-24 约 22:20）：
 
