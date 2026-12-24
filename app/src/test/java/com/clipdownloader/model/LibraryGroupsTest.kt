@@ -136,6 +136,20 @@ class LibraryGroupsTest {
     }
 
     @Test
+    fun group_usesTheAuthorsCurrentNameRightAfterARename_evenBeforeNewWorksArrive() {
+        // 博主刚改名、还没发新作品：作品上的名字全是旧的，组名要用「已下载的博主」里记着的当前名字
+        val onlyOld = listOf(work("a1", "Eva桑", "改名前的作品", 1_000L, authorId = eva))
+        assertEquals("Eva桑", LibraryGroups.group(onlyOld).authors.single().name)
+        val a = LibraryGroups.group(onlyOld, currentNames = mapOf(eva to "Eva")).authors.single()
+        assertEquals("Eva", a.name)
+        assertEquals(listOf("Eva", "Eva桑"), a.names)
+        assertEquals(listOf("Eva桑"), a.previousNames)
+        // 新旧两个名字都能搜到
+        assertEquals(1, LibraryGroups.group(onlyOld, "Eva桑", currentNames = mapOf(eva to "Eva")).authors.size)
+        assertEquals(1, LibraryGroups.group(onlyOld, "eva", currentNames = mapOf(eva to "Eva")).authors.size)
+    }
+
+    @Test
     fun group_showsHandleFromSavedProfiles_andFindsItBySearching() {
         val works = listOf(work("a1", "nie11", "作品", 1_000L, authorId = eva))
         assertEquals("", LibraryGroups.group(works).authors.single().handle)

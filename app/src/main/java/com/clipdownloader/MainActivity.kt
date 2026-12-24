@@ -69,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private var libraryAuthorFilter: LibraryGroups.Author? = null
     /** 主页 ID → 抖音号（来自「已下载的博主」），作品库博主行上显示、搜索用；刷新作品库时重算 */
     private var libraryHandles: Map<String, String> = emptyMap()
+    /** 主页 ID → 博主当前的名字（来自「已下载的博主」）：博主刚改名还没发新作品时，作品库的组名也跟着变 */
+    private var libraryAuthorNames: Map<String, String> = emptyMap()
 
     /** 作品库上次归并时的输入签名：记录与批次都没变就不重新扫磁盘 */
     private var libraryInputSignature = ""
@@ -1183,13 +1185,19 @@ class MainActivity : AppCompatActivity() {
                     }) {
                         is ProfileRefreshOutcome.UpToDate -> {
                             checked++
-                            if (outcome.change.any) changed.add(outcome.author)
+                            if (outcome.change.any) {
+                                changed.add(outcome.author)
+                                toastIdentityChange(outcome.author, outcome.change)
+                            }
                         }
                         is ProfileRefreshOutcome.NewWorks -> {
                             checked++
                             updatedBloggers++
                             totalNewWorks += outcome.newCount
-                            if (outcome.change.any) changed.add(outcome.author)
+                            if (outcome.change.any) {
+                                changed.add(outcome.author)
+                                toastIdentityChange(outcome.author, outcome.change)
+                            }
                         }
                         is ProfileRefreshOutcome.Failed -> {
                             checked++
@@ -1379,14 +1387,17 @@ class MainActivity : AppCompatActivity() {
         SavedProfiles.Identity(author, handle, authorUid)
     }
 
-    /** 状态行里跟在结果后面的变化说明，如「 ｜ 抖音号 A → B」；没变化为空串 */
+    /**
+     * 状态行里跟在结果后面的变化说明，如「 ｜ 抖音号 A → B（主页链接不变，拉新照常）」；没变化为空串。
+     * 实测博主改抖音号后 sec_uid 不变，拉新照常，所以这里顺带把结论告诉用户
+     */
     private fun changeSuffix(change: SavedProfiles.Change?): String =
-        if (change != null && change.any) " ｜ ${change.describe()}" else ""
+        if (change != null && change.any) " ｜ ${change.describe()}（主页链接不变，拉新照常）" else ""
 
-    /** 发现博主改了抖音号 / 改名：长提示一次。主页链接不变、拉新照常，所以只是告知 */
+    /** 发现博主改了抖音号 / 改名：长提示一次，只说变化本身（状态行里有完整说明）。 */
     private fun toastIdentityChange(author: String, change: SavedProfiles.Change?) {
         if (change == null || !change.any) return
-        Toast.makeText(this, "$author：${change.describe()}（主页链接不变，拉新照常）", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "$author：${change.describe()}", Toast.LENGTH_LONG).show()
     }
 
     /** 拉取三平台主页列表（含 3 次退避重试与可选增量早停） */
@@ -1710,7 +1721,7 @@ class MainActivity : AppCompatActivity() {
         }
         l.layoutLibraryAuthorHeader.visibility = View.GONE
         if (libraryByAuthor) {
-            val result = com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery, libraryHandles)
+            val result = com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery, libraryHandles, libraryAuthorNames)
             l.recyclerLibrary.visibility = View.GONE
             l.recyclerLibraryAuthor.visibility = if (result.isEmpty) View.GONE else View.VISIBLE
             l.layoutLibraryEmpty.visibility = if (libraryAllWorks.isEmpty()) View.VISIBLE else View.GONE
@@ -1721,7 +1732,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             val works = if (libraryQuery.isBlank()) libraryAllWorks else {
-                com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery, libraryHandles)
+                com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery, libraryHandles, libraryAuthorNames)
                     .authors.flatMap { it.works }
                     .sortedByDescending { it.publishTimeMs }
             }
@@ -1763,11 +1774,16 @@ class MainActivity : AppCompatActivity() {
             }
             // 这位博主的作品列表要跟着磁盘刷新（评论数、新下载的作品），不能停留在点进来那一刻的快照
             libraryAllWorks = works
-            libraryHandles = savedProfileStore.getProfiles()
+            val savedProfiles = savedProfileStore.getProfiles()
+            libraryHandles = savedProfiles
                 .filter { it.profileId.isNotBlank() && it.handle.isNotBlank() }
                 .associate { it.profileId to it.handle }
+            libraryAuthorNames = savedProfiles
+                .filter { it.profileId.isNotBlank() && it.author.isNotBlank() }
+                .associate { it.profileId to it.author }
             libraryAuthorFilter?.let { old ->
-                com.clipdownloader.model.LibraryGroups.group(works, handles = libraryHandles).authors.firstOrNull { it.key == old.key }
+                com.clipdownloader.model.LibraryGroups.group(works, handles = libraryHandles, currentNames = libraryAuthorNames)
+                    .authors.firstOrNull { it.key == old.key }
             }?.let { libraryAuthorFilter = it }
             renderLibrary()
         }

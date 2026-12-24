@@ -110,7 +110,9 @@ class SavedProfilesAdapter(
             parts.add("共 ${profile.lastTotalWorks} 个作品")
         }
         if (parts.isEmpty()) return profile.profileId.ifBlank { profile.profileUrl }
-        parts.addAll(identityParts(profile))
+        // 抖音号 / 曾用名另起一行：和「时间 · 状态」挤在一行会被截掉，而这正是要看的信息
+        val identity = identityParts(profile)
+        if (identity.isNotEmpty()) parts.add("\n" + identity.joinToString(" · "))
         return parts.joinToString(" · ")
     }
 

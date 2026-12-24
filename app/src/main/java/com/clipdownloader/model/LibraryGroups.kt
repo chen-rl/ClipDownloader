@@ -22,7 +22,7 @@ object LibraryGroups {
     data class Author(
         val key: String,
         val platform: Platform,
-        /** 当前展示用的名字：这位博主最新作品上的作者名 */
+        /** 当前展示用的名字：优先用「已下载的博主」里记着的当前名字，其次是这位博主最新作品上的作者名 */
         val name: String,
         val works: List<LibraryWorks.Work>,
         /** 这位博主作品里最新的发布时间（毫秒，0 = 未知），用于排序 */
@@ -87,11 +87,14 @@ object LibraryGroups {
      * @param query 搜索词：匹配博主的名字（含曾用名）、抖音号或作品文案。命中博主名 / 抖音号的组整组保留，
      *        否则只留文案命中的作品
      * @param handles 主页 ID → 抖音号（显示在博主行上，也能被搜索）
+     * @param currentNames 主页 ID → 博主当前的名字（拉新时拿到的）。有就以它为组名——博主刚改名、
+     *        还没发新作品时，作品上的名字都还是旧的，光看作品就不知道他改名了
      */
     fun group(
         works: List<LibraryWorks.Work>,
         query: String = "",
-        handles: Map<String, String> = emptyMap()
+        handles: Map<String, String> = emptyMap(),
+        currentNames: Map<String, String> = emptyMap()
     ): Result {
         // 1) 先把全部作品按博主归并（搜索前先归并，曾用名才查得到）
         val byId = LinkedHashMap<String, Buf>()
@@ -117,8 +120,11 @@ object LibraryGroups {
             if (host != null) host.works.addAll(buf.works) else rest.add(buf)
         }
         val authors = (withId.map { it.toAuthor() } + rest.map { it.toAuthor() }).map { a ->
+            val current = if (a.authorId.isBlank()) "" else currentNames[a.authorId].orEmpty().trim()
             a.copy(
-                names = namesOf(a.works),
+                // 组名优先用博主当前的名字；作品上出现过的名字（含这个名字）都留着
+                name = current.ifBlank { a.name },
+                names = (listOf(current) + namesOf(a.works)).filter { it.isNotBlank() }.distinct(),
                 handle = if (a.authorId.isBlank()) "" else handles[a.authorId].orEmpty()
             )
         }
