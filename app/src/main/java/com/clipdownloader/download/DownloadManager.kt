@@ -228,6 +228,7 @@ private const val LINE_BREAK = "\n"
     /**
      * 主页下载栏的下载入口：下载「主页下载」栏目里解析勾选好的作品列表。
      * 存到平台文件夹下以博主名命名的子文件夹，成功的作品记入增量去重（blogger_done）。
+     * 博主改过名的话，沿用他原来那个作者目录（见 [com.clipdownloader.model.AuthorFolders]），不另建新目录。
      * 列表拉取与逐作解析由 UI 层（MainActivity.parseAndShowProfile）完成后传入。
      */
     fun enqueueProfileWorks(
@@ -242,10 +243,22 @@ private const val LINE_BREAK = "\n"
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             var allOk = false
             try {
+                // 博主改名后新作品仍落回原来的作者目录：先找这位博主已经在用的目录名
+                //（登记表 → 历史下载记录），都没有才用当前昵称；定下来就登记，清空下载记录后也找得回
+                val registry = com.clipdownloader.util.AuthorDirRegistry.get(context)
+                val folder = com.clipdownloader.model.AuthorFolders.resolve(
+                    platform, profileId, author, registry.folderOf(platform, profileId), recordStore.getRecords()
+                )
+                if (prefs.isPlatformFoldersEnabled() && folder.isNotBlank()) {
+                    registry.remember(platform, profileId, sanitize(folder))
+                }
+                if (folder != author) {
+                    LogFile.d(TAG, "博主目录沿用已有目录：当前昵称「$author」→ 目录「$folder」")
+                }
                 val results = processAndDownload(
                     rawText, platform,
                     preParsed = works,
-                    subFolder = author,
+                    subFolder = folder,
                     recordDone = true,
                     isProfile = true,
                     author = author,

@@ -57,7 +57,12 @@ object LibraryWorks {
         /** 本地已保存的评论与回复总条数（0 = 未保存评论） */
         val commentCount: Int = 0,
         /** 最早版本的平铺作品：文件直接堆在博主文件夹里（文件名形如 `…_m<标识>_…`），没有自己的作品文件夹 */
-        val isLegacyFlat: Boolean = false
+        val isLegacyFlat: Boolean = false,
+        /**
+         * 这位博主的主页 ID（抖音 sec_uid / B站 mid / 快手 userId）。博主改名它不变，
+         * 作品库「按博主」靠它把同一个人的新旧名字归在一起。单链接下载、清空过记录的旧作品可能没有
+         */
+        val authorId: String = ""
     )
 
     /**
@@ -72,6 +77,7 @@ object LibraryWorks {
         var coverUrl = ""
         var dir = ""
         var mediaId = ""
+        var authorId = ""
         val paths = LinkedHashMap<String, Pair<String, Long>>()   // 路径 → (记录里的类型, 时长)
         val sizes = HashMap<String, Long>()
     }
@@ -88,9 +94,15 @@ object LibraryWorks {
     /**
      * 把下载记录归并成作品列表，并扫描 [roots] 全部保存根目录（如私有空间 + 尚未迁移的公共目录）。
      * 过滤掉记录里已经不存在于磁盘上的残留路径，保证以磁盘为准。
+     *
+     * @param authorDirs 「平台|作者目录名」→ 主页 ID（见 [AuthorDirRegistry]）。用来把**没有下载记录**的作品
+     *        （记录被清空、从别的设备拷来的）也按所在目录认回博主名下；主页批量的下载记录也会推一份
      */
-    fun build(records: List<DownloadRecord>, roots: List<File>): List<Work> {
+    fun build(records: List<DownloadRecord>, roots: List<File>, authorDirs: Map<String, String> = emptyMap()): List<Work> {
         val drafts = LinkedHashMap<String, Draft>()
+        // 作者目录 → 主页 ID：先从下载记录里推，再用调用方带来的登记表补上记录里已经没有的目录
+        val idByFolder = AuthorFolders.idByFolder(records).toMutableMap()
+        authorDirs.forEach { (k, v) -> if (v.isNotBlank()) idByFolder.putIfAbsent(k, v) }
         records.forEach { record ->
             val paths = record.filePaths
             val titles = record.itemTitles
@@ -124,12 +136,19 @@ object LibraryWorks {
                         if (!record.isProfile) record.mediaId else ""
                     }
                 }
+                // 这位博主是谁：主页批量的记录存着主页 ID，博主改名后它也不变；
+                // 记录里没有（或形态不对）就看文件所在的作者目录是不是哪位博主的
+                if (d.authorId.isBlank()) {
+                    val folder = authorOf(record.platform, path, token)
+                    d.authorId = AuthorFolders.profileIdOf(record)
+                        .ifBlank { idByFolder["${record.platform.name}|$folder"].orEmpty() }
+                }
                 d.publishTimeMs = maxOf(d.publishTimeMs, record.publishTimes.getOrNull(i) ?: 0L)
                 if (d.coverUrl.isBlank()) d.coverUrl = record.coverUrls.getOrNull(i).orEmpty()
                 if (d.dir.isBlank()) d.dir = File(path).parent.orEmpty()
             }
         }
-        roots.distinctBy { it.absolutePath }.forEach { scanRoot(it, drafts) }
+        roots.distinctBy { it.absolutePath }.forEach { scanRoot(it, drafts, idByFolder) }
         return drafts.values.map { d ->
             val items = d.paths.map { (path, meta) ->
                 val tail = WorkLayout.tailOf(File(path).name)
@@ -163,7 +182,8 @@ object LibraryWorks {
                 coverUrl = d.coverUrl,
                 mediaId = d.mediaId.ifBlank { commentSummary.workId },
                 commentCount = commentSummary.savedCount,
-                isLegacyFlat = d.legacy
+                isLegacyFlat = d.legacy,
+                authorId = d.authorId
             )
         }
     }
@@ -180,7 +200,7 @@ object LibraryWorks {
      * 文案从目录名 / 旧文件名还原，作者与平台从路径还原，发布时间取文件修改时间——
      * 本应用落盘时把修改时间写成了发布时间。
      */
-    private fun scanRoot(root: File, drafts: LinkedHashMap<String, Draft>) {
+    private fun scanRoot(root: File, drafts: LinkedHashMap<String, Draft>, idByFolder: Map<String, String>) {
         val files = runCatching {
             root.walkTopDown().maxDepth(4).filter { it.isFile }.toList()
         }.getOrDefault(emptyList())
@@ -200,6 +220,9 @@ object LibraryWorks {
             val platform = Platform.values().firstOrNull { segments.contains(it.folderName) }
             if (platform != null && d.platform == Platform.OTHER) d.platform = platform
             if (d.author.isBlank()) d.author = authorOf(d.platform, path, token)
+            if (d.authorId.isBlank()) {
+                d.authorId = idByFolder["${d.platform.name}|${authorOf(d.platform, path, token)}"].orEmpty()
+            }
         }
     }
 

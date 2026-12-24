@@ -14,6 +14,7 @@ import com.clipdownloader.util.ThumbLoader
  * 点博主头部进入这位博主的全部作品；点某张封面直接进作品详情。
  *
  * 头像用的是这位博主第一个作品的封面——作品库里没有单独存博主头像。
+ * 博主行上带抖音号（来自「已下载的博主」）；改过名的附「曾用名」。
  */
 class LibraryAuthorAdapter(
     private val onOpenWork: (com.clipdownloader.model.LibraryWorks.Work) -> Unit,
@@ -48,8 +49,10 @@ class LibraryAuthorAdapter(
         val latest = PublishTime.dateText(a.latestPublishMs)
         b.tvAuthorMeta.text = buildString {
             append("${a.platform.displayName} · ${a.works.size} 个作品")
+            if (a.handle.isNotBlank()) append(" · 抖音号 ").append(a.handle)
             if (a.commentCount > 0) append(" · 评论 ").append(com.clipdownloader.model.WorkComments.formatCount(a.commentCount.toLong()))
             if (latest.isNotBlank()) append(" · 最新 ").append(latest)
+            if (a.previousNames.isNotEmpty()) append(" · 曾用名 ").append(a.previousNames.joinToString("、"))
         }
         // 头像位：用这位博主最新作品的封面
         val cover = a.works.firstOrNull()

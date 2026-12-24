@@ -9,12 +9,19 @@ import org.junit.Test
  */
 class LibraryGroupsTest {
 
-    private fun work(token: String, author: String, title: String, publish: Long, platform: Platform = Platform.DOUYIN, comments: Int = 0) =
-        LibraryWorks.Work(
-            token = token, platform = platform, title = title, author = author, publishTimeMs = publish,
-            dir = "/vault/$token", files = emptyList(), typeLabel = "视频", coverPath = "", coverUrl = "",
-            commentCount = comments
-        )
+    private fun work(
+        token: String,
+        author: String,
+        title: String,
+        publish: Long,
+        platform: Platform = Platform.DOUYIN,
+        comments: Int = 0,
+        authorId: String = ""
+    ) = LibraryWorks.Work(
+        token = token, platform = platform, title = title, author = author, publishTimeMs = publish,
+        dir = "/vault/$token", files = emptyList(), typeLabel = "视频", coverPath = "", coverUrl = "",
+        commentCount = comments, authorId = authorId
+    )
 
     @Test
     fun group_mergesByPlatformAndAuthor_andSortsByLatestWork() {
@@ -65,5 +72,77 @@ class LibraryGroupsTest {
         assertEquals(1, r.authors.size)
         assertEquals("未知作者", r.authors[0].displayName)
         assertEquals(12, r.authors[0].commentCount)
+    }
+
+    // ==================== 博主改名：按主页 ID 归并，不按作者名 ====================
+
+    private val eva = "MS4wLjABAAAAkzvqfrPQnKFz8e7K08oi4e_WY28XLuN8a4tUWxGYjmzLvN1S5jLKkU_mNlVZF8iM"
+
+    @Test
+    fun group_renamedAuthorStaysInOneGroup_showsNewestName_keepsOldNameForSearch() {
+        // 公开实例：2023-11 的分享口令写「Eva桑」，今天同一件作品的页面上是「Eva」，sec_uid 没变
+        val works = listOf(
+            work("a1", "Eva桑", "真没拉腿#05", 1_000L, authorId = eva),
+            work("a2", "Eva", "后来的作品", 5_000L, authorId = eva)
+        )
+        val r = LibraryGroups.group(works)
+
+        assertEquals(1, r.authors.size)
+        val a = r.authors[0]
+        assertEquals("Eva", a.name)                       // 组名用最新的名字
+        assertEquals(listOf("Eva", "Eva桑"), a.names)       // 旧名字留着
+        assertEquals(listOf("Eva桑"), a.previousNames)
+        assertEquals(eva, a.authorId)
+        assertEquals(listOf("后来的作品", "真没拉腿#05"), a.works.map { it.title })
+
+        // 搜旧名字能找到这位博主（整组保留），搜新名字当然也行
+        assertEquals(2, LibraryGroups.group(works, "Eva桑").authors.single().works.size)
+        assertEquals(2, LibraryGroups.group(works, "eva").authors.single().works.size)
+        // 搜文案只留命中的作品，组名仍是当前名字
+        val byTitle = LibraryGroups.group(works, "拉腿").authors.single()
+        assertEquals(listOf("真没拉腿#05"), byTitle.works.map { it.title })
+        assertEquals("Eva", byTitle.name)
+        assertTrue(byTitle.previousNames.isNotEmpty())
+    }
+
+    @Test
+    fun group_sameNameDifferentPeople_stayApartWhenTheyHaveDifferentProfileIds() {
+        val works = listOf(
+            work("a1", "小王", "第一个小王的作品", 2_000L, authorId = "MS4wLjABAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            work("b1", "小王", "另一个小王的作品", 1_000L, authorId = "MS4wLjABBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+        )
+        assertEquals(2, LibraryGroups.group(works).authors.size)
+        assertEquals(2, LibraryGroups.group(works).workCount)
+    }
+
+    @Test
+    fun group_worksWithoutProfileId_goByName_andJoinTheGroupWithTheSameCurrentName() {
+        val works = listOf(
+            work("a1", "nie11", "主页下载的", 1_000L, authorId = eva),
+            // 单链接下载的同一博主的作品：没有主页 ID，但作者名和那个组的当前名字相同 → 并进去
+            work("s1", "nie11", "单链接下载的", 9_000L),
+            // 不同平台的同名作者：另算一位
+            work("s2", "nie11", "B站上的 nie11", 8_000L, platform = Platform.BILIBILI),
+            // 名字对不上任何带 ID 的组（比如改名前的旧名字、而又没有主页 ID）：自己一组
+            work("s3", "旧名字", "没 ID 的旧作品", 500L)
+        )
+        val r = LibraryGroups.group(works)
+        assertEquals(listOf("nie11", "nie11", "旧名字"), r.authors.map { it.name })
+        val main = r.authors.first()
+        assertEquals(eva, main.authorId)
+        assertEquals(2, main.works.size)
+        assertEquals("", r.authors[1].authorId)
+        assertEquals(Platform.BILIBILI, r.authors[1].platform)
+    }
+
+    @Test
+    fun group_showsHandleFromSavedProfiles_andFindsItBySearching() {
+        val works = listOf(work("a1", "nie11", "作品", 1_000L, authorId = eva))
+        assertEquals("", LibraryGroups.group(works).authors.single().handle)
+        val a = LibraryGroups.group(works, handles = mapOf(eva to "nieTvTian")).authors.single()
+        assertEquals("nieTvTian", a.handle)
+        // 按抖音号搜索
+        assertEquals(1, LibraryGroups.group(works, "nietvtian", mapOf(eva to "nieTvTian")).authors.size)
+        assertTrue(LibraryGroups.group(works, "nietvtian").isEmpty)
     }
 }

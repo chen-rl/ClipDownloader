@@ -221,4 +221,40 @@ class LibraryWorksTest {
         assertEquals("", LibraryWorks.authorOf(Platform.DOUYIN, "$root/Douyin/x.mp4", videoToken))
         assertEquals("", LibraryWorks.authorOf(Platform.DOUYIN, "$root/x.mp4", videoToken))
     }
+
+    // ==================== 作品属于哪位博主（authorId） ====================
+
+    private val sec = "MS4wLjABAAAAKoSHpdcrBtD-BLlPR7AgdRhynsJ8U257_t6ONiiopTbYtkichnIYIu"
+    private val videoName = "人太多大部分是漫无目的的走#夏天#蓝调#傍晚"
+
+    @Test
+    fun build_givesWorksTheirAuthorsProfileId_fromProfileBatchRecords() {
+        val f = touch("$authorDir/2026-03-26_${videoName}_$videoToken/${videoName}_$videoToken.mp4", 100)
+        // 主页批量的记录：mediaId 就是博主的主页 ID
+        assertEquals(sec, LibraryWorks.build(listOf(batch(f).copy(mediaId = sec)), File(root)).single().authorId)
+        // 单链接下载：mediaId 是作品 ID，不是博主
+        assertEquals("", LibraryWorks.build(listOf(batch(f, profile = false).copy(mediaId = "7704268114222419112")), File(root)).single().authorId)
+        // 老记录里存的不是主页 ID 的形态：不认，免得把不相干的作品归到一个人名下
+        assertEquals("", LibraryWorks.build(listOf(batch(f).copy(mediaId = "7704268114222419112")), File(root)).single().authorId)
+    }
+
+    @Test
+    fun build_adoptsFilesWithoutRecords_byTheAuthorsFolder() {
+        val dir = "$authorDir/2026-03-26_${videoName}_$videoToken"
+        val known = touch("$dir/${videoName}_$videoToken.mp4", 100)
+        // 封面是落盘时另存的：没有记录，靠「所在目录是哪位博主的」认回去
+        touch("$dir/${videoName}_${videoToken}_01_cover.jpeg", 10)
+        val one = LibraryWorks.build(listOf(batch(known).copy(mediaId = sec)), File(root)).single()
+        assertEquals(sec, one.authorId)
+        assertEquals(2, one.files.size)
+
+        // 记录被清空：全靠调用方带来的登记表（「平台|目录名」→ 主页 ID）
+        val other = touch("$authorDir/2026-07-15_都说落子无悔_$liveToken/都说落子无悔_$liveToken.mp4", 50)
+        assertTrue(File(known).delete())
+        assertTrue(LibraryWorks.build(emptyList(), File(root)).all { it.authorId == "" })
+        val adopted = LibraryWorks.build(emptyList(), listOf(File(root)), mapOf("DOUYIN|nie11" to sec))
+        assertEquals(2, adopted.size)
+        assertTrue(adopted.all { it.authorId == sec })
+        assertTrue(adopted.any { File(it.dir) == File(other).parentFile })
+    }
 }

@@ -67,6 +67,8 @@ class MainActivity : AppCompatActivity() {
     private var libraryQuery: String = ""
     /** 非 null 时只看这一位博主（从按博主视图点进来） */
     private var libraryAuthorFilter: LibraryGroups.Author? = null
+    /** 主页 ID → 抖音号（来自「已下载的博主」），作品库博主行上显示、搜索用；刷新作品库时重算 */
+    private var libraryHandles: Map<String, String> = emptyMap()
 
     /** 作品库上次归并时的输入签名：记录与批次都没变就不重新扫磁盘 */
     private var libraryInputSignature = ""
@@ -1695,18 +1697,20 @@ class MainActivity : AppCompatActivity() {
                 com.clipdownloader.model.LibraryGroups.group(author.works, libraryQuery).authors.firstOrNull()?.works.orEmpty()
             }
             l.layoutLibraryAuthorHeader.visibility = View.VISIBLE
-            l.tvLibraryAuthorTitle.text = "${author.displayName} 的 ${works.size} 个作品"
+            l.tvLibraryAuthorTitle.text = "${author.displayName} 的 ${works.size} 个作品" +
+                if (author.handle.isBlank()) "" else " ｜ 抖音号 ${author.handle}"
             l.recyclerLibrary.visibility = if (works.isEmpty()) View.GONE else View.VISIBLE
             l.recyclerLibraryAuthor.visibility = View.GONE
             // 只在作品库真的为空时显示空态；搜索无结果由汇总行的「没有匹配…」说明
             l.layoutLibraryEmpty.visibility = if (libraryAllWorks.isEmpty()) View.VISIBLE else View.GONE
             libraryAdapter.submit(works)
-            l.tvLibrarySummary.text = "${author.platform.displayName} · ${author.works.size} 个作品"
+            l.tvLibrarySummary.text = "${author.platform.displayName} · ${author.works.size} 个作品" +
+                if (author.previousNames.isEmpty()) "" else " · 曾用名 ${author.previousNames.joinToString("、")}"
             return
         }
         l.layoutLibraryAuthorHeader.visibility = View.GONE
         if (libraryByAuthor) {
-            val result = com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery)
+            val result = com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery, libraryHandles)
             l.recyclerLibrary.visibility = View.GONE
             l.recyclerLibraryAuthor.visibility = if (result.isEmpty) View.GONE else View.VISIBLE
             l.layoutLibraryEmpty.visibility = if (libraryAllWorks.isEmpty()) View.VISIBLE else View.GONE
@@ -1717,7 +1721,7 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             val works = if (libraryQuery.isBlank()) libraryAllWorks else {
-                com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery)
+                com.clipdownloader.model.LibraryGroups.group(libraryAllWorks, libraryQuery, libraryHandles)
                     .authors.flatMap { it.works }
                     .sortedByDescending { it.publishTimeMs }
             }
@@ -1741,8 +1745,10 @@ class MainActivity : AppCompatActivity() {
      */
     private fun refreshLibrary(force: Boolean) {
         if (!::libraryAdapter.isInitialized) return
+        // 已保存的博主也计入签名：拉新发现改号 / 改名后，博主行上的抖音号、曾用名要跟着变
         val signature = recordStore.getRecords().joinToString(",") { "${it.batchId}:${it.itemCount}" } +
-            "|" + downloadManager.getBatches().joinToString(",") { "${it.batchId}:${it.phase}" }
+            "|" + downloadManager.getBatches().joinToString(",") { "${it.batchId}:${it.phase}" } +
+            "|" + savedProfileStore.getProfiles().joinToString(",") { "${it.profileId}:${it.handle}:${it.author}" }
         if (!force && signature == libraryInputSignature) return
         libraryInputSignature = signature
         libraryJob?.cancel()
@@ -1750,13 +1756,18 @@ class MainActivity : AppCompatActivity() {
             val works = withContext(Dispatchers.IO) {
                 LibraryWorks.build(
                     recordStore.getRecords(),
-                    listOf(prefs.privateVaultDir(this@MainActivity), File(prefs.getPublicSavePath()))
+                    listOf(prefs.privateVaultDir(this@MainActivity), File(prefs.getPublicSavePath())),
+                    // 博主目录登记表：记录被清空的作品也按所在目录认回博主名下
+                    com.clipdownloader.util.AuthorDirRegistry.get(this@MainActivity).idByFolder()
                 )
             }
             // 这位博主的作品列表要跟着磁盘刷新（评论数、新下载的作品），不能停留在点进来那一刻的快照
             libraryAllWorks = works
+            libraryHandles = savedProfileStore.getProfiles()
+                .filter { it.profileId.isNotBlank() && it.handle.isNotBlank() }
+                .associate { it.profileId to it.handle }
             libraryAuthorFilter?.let { old ->
-                com.clipdownloader.model.LibraryGroups.group(works).authors.firstOrNull { it.key == old.key }
+                com.clipdownloader.model.LibraryGroups.group(works, handles = libraryHandles).authors.firstOrNull { it.key == old.key }
             }?.let { libraryAuthorFilter = it }
             renderLibrary()
         }
